@@ -1,14 +1,26 @@
 # Seasonal foliage
 
-Day 7 of [Advent of AI Slop](https://advent-of-slop.quesma.com): a zenlike simulation of lifeforms growing.
+Day 7 of [Advent of AI Slop](https://advent-of-slop.quesma.com): a clearing of lifeforms that grow, fruit, burn and
+feed the ground they burn on.
 
 There are no fixed species. One parametric grammar writes out each tree's L-system rule from its genome — trunk
 chain length, number of side branches, whether a continuing symbol carries the growth, doubled turns — plus angles,
 lengths, growth rate (branches extend from the ground up, they never appear), lifespan and when fading begins. Seeds
 mutate the numbers by a Gaussian and occasionally edit the grammar itself: a branch added, a turn doubled, a family
-switched. Some genomes are indeterminate — they keep rewriting and their tips never quite stop.
+switched. Some genomes are indeterminate: their outermost tips keep budding new segments, so those trees never stop
+growing until the sky, or a neighbour's wood, says no.
 
-- Click a **ball**: it bursts into seeds that fall and take root as new trees, each a mutated descendant.
+Every tree claims the sky it grows into. A branch that would cross into a neighbour's air stops there, and so does
+everything it was going to grow. Nothing is ever refused a place to grow: crowded ground, or ground short of ash,
+only grows smaller trees.
+
+A tree lives, fruits christmas balls, and dries out. Fire takes a whole tree at one instant — it turns into a
+quadtree of flame squares, no wood left behind — which flicker, rise on hot air and fall as ash into the strip of
+ground below. That ash is what the next seeds grow in.
+
+- Click a **ball**: it bursts into seeds that fall and take root as new trees, each a mutated descendant. Ripe balls
+  also shed seeds by themselves.
+- Click a **living tree**: it catches fire.
 - Click a **dead, faded tree**: it dissolves into a quadtree of falling pixels and plants its own successor.
 
 ## Sources

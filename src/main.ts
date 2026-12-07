@@ -13,6 +13,12 @@ if (ctx === null) throw new Error('No 2d context');
 let W = 0;
 let H = 0;
 let groundY = 0;
+let reclaim: (() => void) | null = null; // set once the trees exist
+
+// the ground: a band of soil that collects fertile ash
+const BIN = 8;
+let fertility = new Float32Array(1);
+const specks: Array<{ x: number; y: number; hue: number; a: number }> = [];
 
 function resize(): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -22,6 +28,18 @@ function resize(): void {
   canvas.height = Math.round(H * dpr);
   ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
   groundY = H - 28;
+  const next = new Float32Array(Math.ceil(W / BIN) + 1);
+  next.set(fertility.subarray(0, Math.min(fertility.length, next.length)));
+  fertility = next;
+  reclaim?.();
+}
+
+function addAsh(x: number): void {
+  const bin = clamp(Math.floor(x / BIN), 0, fertility.length - 1);
+  fertility[bin] = Math.min((fertility[bin] ?? 0) + 0.12, 1);
+  if (specks.length < 800) {
+    specks.push({ x, y: groundY + 2 + Math.random() * 12, hue: 28 + Math.random() * 24, a: 0.2 + Math.random() * 0.3 });
+  }
 }
 window.addEventListener('resize', resize);
 resize();
@@ -70,6 +88,7 @@ interface Genome {
   rate: number; // growth speed, px per second — a branch extends, it does not appear
   life: number; // seconds until fully faded
   fadeStart: number; // fraction of life when fading begins
+  burn: number; // 0..1 flammability: how readily the tree catches fire
   hue: number;
   sat: number;
   seed: number;
@@ -86,36 +105,48 @@ function sampleGenome(rng: () => number): Genome {
     angle: 12 + rng() * 26, len: 6 + rng() * 8, lenDecay: 0.7 + rng() * 0.22,
     noise: 0.02 + rng() * 0.1,
     rate: 25 + rng() * 80, life: 40 + rng() * 180, fadeStart: 0.3 + rng() * 0.5,
+    burn: rng() < 0.4 ? rng() : 0,
     hue: rng() * 360, sat: 30 + rng() * 45,
     seed: Math.floor(rng() * 1e9),
   };
 }
 
-// mutation rules: numbers drift by a Gaussian, grammar edits are rare single steps
-function mutate(g: Genome): Genome {
-  const rng = mulberry32((g.seed * 7919 + 13) >>> 0);
-  const m = (v: number, s: number, lo: number, hi: number): number =>
-    clamp(v * (1 + gauss(rng) * s), lo, hi);
+// mutation rules: numbers drift by a Gaussian, grammar edits are common single steps,
+// and every so often a seed is a sport — a near-resample, so lines never look cloned
+function mutate(g: Genome, salt = 0): Genome {
+  const rng = mulberry32((g.seed ^ Math.imul(salt + 1, 0x27d4eb2d)) >>> 0);
+  const sport = rng() < 0.15;
+  const s = sport ? 3 : 1; // sports jump instead of nudge
+  const m = (v: number, sig: number, lo: number, hi: number): number =>
+    clamp(v * (1 + gauss(rng) * sig * s), lo, hi);
   const step = (v: number, lo: number, hi: number): number =>
-    rng() < 0.25 ? clamp(v + (rng() < 0.5 ? -1 : 1), lo, hi) : v;
+    rng() < (sport ? 0.9 : 0.45) ? clamp(v + (rng() < 0.5 ? -1 : 1), lo, hi) : v;
   let nx = g.nx;
-  if (rng() < 0.12) nx = nx === 0 ? 2 : nx === 3 ? 0 : nx + 1; // switch family, rarely
-  return {
+  if (rng() < (sport ? 0.5 : 0.15)) nx = nx === 0 ? 2 : nx === 3 ? 0 : nx + 1; // switch family
+  const child = {
     nF: step(g.nF, 1, 3), nB: step(g.nB, 1, 3), nx,
-    dbl: rng() < 0.15 ? 1 - g.dbl : g.dbl,
+    dbl: rng() < 0.2 ? 1 - g.dbl : g.dbl,
     iter: step(g.iter, 3, 7),
-    extra: rng() < 0.2 ? (rng() < 0.5 ? 0 : pick(rng, 1, 2)) : g.extra,
-    angle: m(g.angle, 0.09, 8, 45),
-    len: m(g.len, 0.1, 4, 14),
-    lenDecay: m(g.lenDecay, 0.05, 0.6, 0.95),
-    noise: m(g.noise, 0.2, 0.01, 0.2),
-    rate: m(g.rate, 0.12, 12, 160),
-    life: m(g.life, 0.15, 25, 300),
-    fadeStart: m(g.fadeStart, 0.08, 0.2, 0.9),
-    hue: (g.hue + gauss(rng) * 14 + 360) % 360,
-    sat: m(g.sat, 0.1, 15, 85),
+    extra: rng() < 0.25 ? (rng() < 0.5 ? 0 : pick(rng, 1, 2)) : g.extra,
+    angle: m(g.angle, 0.18, 8, 45),
+    len: m(g.len, 0.25, 4, 14),
+    lenDecay: m(g.lenDecay, 0.08, 0.6, 0.95),
+    noise: m(g.noise, 0.3, 0.01, 0.2),
+    rate: m(g.rate, 0.3, 12, 160),
+    life: m(g.life, 0.25, 25, 300),
+    fadeStart: m(g.fadeStart, 0.12, 0.2, 0.9),
+    burn: clamp(g.burn + gauss(rng) * 0.15 * s, 0, 1),
+    hue: (g.hue + gauss(rng) * 40 * s + 360) % 360,
+    sat: m(g.sat, 0.15, 15, 85),
     seed: Math.floor(rng() * 1e9),
   };
+  // no seed may be a clone of its parent's grammar: force one edit if none landed
+  if (child.nF === g.nF && child.nB === g.nB && child.nx === g.nx && child.dbl === g.dbl &&
+      child.iter === g.iter && child.extra === g.extra) {
+    if (rng() < 0.5) child.nB = g.nB < 3 ? g.nB + 1 : g.nB - 1; // always a real change
+    else child.dbl = 1 - g.dbl;
+  }
+  return child;
 }
 
 const BALL_HUES = [350, 42, 195, 320, 15];
@@ -153,21 +184,29 @@ function growthFactor(g: Genome): number {
 interface Seg {
   x1: number; y1: number; x2: number; y2: number;
   depth: number;
+  parent: number; // the segment this one grows from, -1 for the trunk's first
+  blocked: boolean; // stopped by a neighbour's canopy: it never grows
   start: number; // when this branch reaches this segment's base
   dur: number; // how long it takes to extend to full length
   tip: boolean; // an indeterminate plan's last tips keep extending
 }
-interface Ball { x: number; y: number; birth: number; hue: number; r: number; }
+interface Ball { x: number; y: number; birth: number; grow: number; hue: number; r: number; }
 
 interface Tree {
   g: Genome;
   x: number;
   age: number;
   fit: number;
+  maxEnd: number; // when the last segment finishes extending
+  burn: number; // -1 = not burning; 0..1 = how far the flame front has climbed
   segs: Seg[];
   byDepth: Seg[][];
   maxDepth: number;
   balls: Ball[];
+  claims: number[]; // the sky cells this tree occupies
+  tips: number[]; // indices of segments that may keep budding (indeterminate plans)
+  budded: number; // how many new segments it has grown since
+  fire: FireSq[]; // when burning: the quadtree of flame squares still to be lit
   bbox: { x0: number; y0: number; x1: number; y1: number };
 }
 
@@ -186,17 +225,18 @@ function rewrite(g: Genome): { program: string; levels: number } {
   return { program: s, levels };
 }
 
-function buildTree(g: Genome, x: number): Tree {
+function buildTree(g: Genome, x: number, scale = 1): Tree {
   const rng = mulberry32(g.seed);
   const { program } = rewrite(g);
 
   const segs: Seg[] = [];
-  const stack: Array<{ x: number; y: number; a: number; d: number; t: number }> = [];
+  const stack: Array<{ x: number; y: number; a: number; d: number; t: number; last: number }> = [];
   let px = 0;
   let py = 0;
   let a = -Math.PI / 2;
   let d = 0;
   let t = 0; // the turtle's clock: when it arrived here
+  let last = -1; // the segment the next one grows out of
   let maxDepth = 0;
 
   const step = (): number => g.len * Math.pow(g.lenDecay, d);
@@ -207,8 +247,9 @@ function buildTree(g: Genome, x: number): Tree {
       const qy = py + Math.sin(a) * l;
       // deeper levels of an indeterminate plan grow slower; the tip never quite stops
       const dur = (l / g.rate) * Math.pow(1.6, Math.max(0, d - g.iter));
-      segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, start: t, dur, tip: false });
+      segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, parent: last, blocked: false, start: t, dur, tip: false });
       t += dur; // the next segment in the chain starts where this one arrived
+      last = segs.length - 1;
       px = qx;
       py = qy;
       if (d > maxDepth) maxDepth = d;
@@ -220,11 +261,11 @@ function buildTree(g: Genome, x: number): Tree {
       const turn = ((g.angle * (1 + gauss(rng) * g.noise)) * Math.PI) / 180;
       a += c === '+' ? turn : -turn;
     } else if (c === '[') {
-      stack.push({ x: px, y: py, a, d, t });
+      stack.push({ x: px, y: py, a, d, t, last });
       d++;
     } else if (c === ']') {
       const s = stack.pop();
-      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; }
+      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; last = s.last; }
     }
   }
 
@@ -238,47 +279,180 @@ function buildTree(g: Genome, x: number): Tree {
     x1 = Math.max(x1, s.x1, s.x2); y1 = Math.max(y1, s.y1, s.y2);
   }
 
-  // fit the tree to the sky it has: shrink the giants, gently raise the runts
+  // fit the tree to the sky it has: shrink the giants, gently raise the runts,
+  // and shrink further when the ground is crowded or starved of ash
   const w = x1 - x0, h = y1 - y0;
-  const fit = Math.min(h > 0 ? (H * 0.62) / h : 1, w > 0 ? (W * 0.4) / w : 1, 2.2);
+  const fit = Math.min(h > 0 ? (H * 0.66) / h : 1, w > 0 ? (W * 0.42) / w : 1, 2.6) * scale;
   if (fit !== 1) {
     for (const s of segs) { s.x1 *= fit; s.y1 *= fit; s.x2 *= fit; s.y2 *= fit; }
     x0 *= fit; y0 *= fit; x1 *= fit; y1 *= fit;
   }
 
-  // christmas balls: a few of the finest tips, lit on some time after the tip finishes
-  const tips = byDepth[maxDepth] ?? [];
-  const balls: Ball[] = [];
-  const nBalls = Math.min(4, Math.max(2, Math.floor(tips.length / 12)));
-  const stride = Math.max(1, Math.floor(tips.length / nBalls));
-  for (let i = 0; i < tips.length && balls.length < nBalls; i += stride) {
-    const tip = tips[i]!;
-    balls.push({
-      x: tip.x2, y: tip.y2,
-      birth: tip.start + tip.dur + 2 + balls.length * (3 + rng() * 4),
-      hue: BALL_HUES[Math.floor(rng() * BALL_HUES.length)]!,
-      r: 4 + rng() * 2.5,
-    });
+  // no tree grows through another: a branch that would touch a neighbour's wood stops,
+  // and everything beyond it stops with it; the trunk (depth 0) always establishes
+  for (const s of segs) {
+    if (s.parent >= 0 && segs[s.parent]!.blocked) s.blocked = true;
+    else if (s.depth > 0 && hitsNeighbour(x, s)) s.blocked = true;
   }
 
-  return { g, x, age: 0, fit, segs, byDepth, maxDepth, balls, bbox: { x0, y0, x1, y1 } };
+  // christmas balls: spread over the canopy by farthest-point sampling —
+  // program order is depth-first, so striding tips would clump them on one branch
+  let maxEnd = 0;
+  x0 = Infinity; y0 = Infinity; x1 = -Infinity; y1 = -Infinity;
+  for (const s of segs) {
+    if (s.blocked) continue;
+    maxEnd = Math.max(maxEnd, s.start + s.dur);
+    x0 = Math.min(x0, s.x1, s.x2); y0 = Math.min(y0, s.y1, s.y2);
+    x1 = Math.max(x1, s.x1, s.x2); y1 = Math.max(y1, s.y1, s.y2);
+  }
+  if (!isFinite(x0)) { x0 = y0 = x1 = y1 = 0; }
+  const tips = (byDepth[maxDepth] ?? []).filter((s) => !s.blocked);
+  // an indeterminate plan keeps growing from its outermost tips: every leaf may bud again
+  const tipIdx: number[] = [];
+  if (g.extra > 0) {
+    const parents = new Set(segs.map((s) => s.parent));
+    segs.forEach((s, i) => {
+      if (s.blocked || parents.has(i)) return;
+      s.tip = true;
+      tipIdx.push(i);
+    });
+  }
+  const balls: Ball[] = [];
+  if (tips.length > 0) {
+    const nBalls = Math.min(4, Math.max(2, Math.floor(tips.length / 12)));
+    const chosen: Seg[] = [tips[Math.floor(rng() * tips.length)]!];
+    while (chosen.length < nBalls) {
+      let best: Seg | null = null;
+      let bestD = -1;
+      for (const s of tips) {
+        let d = Infinity;
+        for (const c of chosen) {
+          const dx = s.x2 - c.x2, dy = s.y2 - c.y2;
+          d = Math.min(d, dx * dx + dy * dy);
+        }
+        if (d > bestD) { bestD = d; best = s; }
+      }
+      if (best === null) break;
+      chosen.push(best);
+    }
+    for (const tip of chosen) {
+      const tipEnd = tip.start + tip.dur;
+      balls.push({
+        x: tip.x2, y: tip.y2,
+        // usually the tree finishes growing before fruiting; sometimes it fruits early
+        birth: (rng() < 0.8 ? Math.max(maxEnd, tipEnd) : tipEnd) + 2 + balls.length * (3 + rng() * 4),
+        grow: 5 + rng() * 5, // the ball itself swells slowly
+        hue: BALL_HUES[Math.floor(rng() * BALL_HUES.length)]!,
+        r: 4 + rng() * 2.5,
+      });
+    }
+  }
+
+  return {
+    g, x, age: 0, fit, maxEnd, burn: -1, segs, byDepth, maxDepth, balls,
+    claims: [], tips: tipIdx, budded: 0, fire: [], bbox: { x0, y0, x1, y1 },
+  };
 }
 
 // ---------- the world ----------
 
 interface Seed { x: number; y: number; vx: number; vy: number; g: Genome; }
-interface Flake { x: number; y: number; s: number; vx: number; vy: number; rot: number; vr: number; life: number; hue: number; sat: number; }
+interface Flake { x: number; y: number; s: number; vx: number; vy: number; rot: number; vr: number; life: number; hue: number; sat: number; flame: boolean; }
+interface Ash { x: number; y: number; vx: number; vy: number; }
+interface FireSq { x: number; y: number; s: number; at: number; } // a quad of fire, and when the front reaches it
 
-const MAX_TREES = 9;
 const trees: Tree[] = [];
 const seeds: Seed[] = [];
 const flakes: Flake[] = [];
+const ash: Ash[] = [];
 const worldRng = mulberry32(20261207);
 let emptySince = -1;
 
+// ---------- who owns the sky ----------
+// a coarse grid of occupied cells: a branch that would grow into a neighbour stops there
+
+const CELL = 7;
+let occ = new Uint16Array(1);
+let occCols = 0;
+let occRows = 0;
+
+function resetOcc(): void {
+  occCols = Math.ceil(W / CELL) + 1;
+  occRows = Math.ceil(Math.max(groundY, 1) / CELL) + 1;
+  occ = new Uint16Array(occCols * occRows);
+}
+
+function cellAt(x: number, y: number): number {
+  const cx = Math.floor(x / CELL);
+  const cy = Math.floor(y / CELL);
+  if (cx < 0 || cy < 0 || cx >= occCols || cy >= occRows) return -1;
+  return cy * occCols + cx;
+}
+
+// does this segment, sampled along its length, touch a cell another tree holds?
+function hitsNeighbour(treeX: number, s: Seg): boolean {
+  const ax = treeX + s.x1, ay = groundY + s.y1, bx = treeX + s.x2, by = groundY + s.y2;
+  const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
+  for (let k = 1; k <= n; k++) {
+    const i = cellAt(ax + (bx - ax) * (k / n), ay + (by - ay) * (k / n));
+    if (i >= 0 && occ[i]! > 0) return true;
+  }
+  return false;
+}
+
+function claimSeg(t: Tree, s: Seg): void {
+  const ax = t.x + s.x1, ay = groundY + s.y1, bx = t.x + s.x2, by = groundY + s.y2;
+  const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
+  for (let k = 0; k <= n; k++) {
+    const i = cellAt(ax + (bx - ax) * (k / n), ay + (by - ay) * (k / n));
+    if (i < 0) continue;
+    occ[i] = Math.min(occ[i]! + 1, 65535);
+    t.claims.push(i);
+  }
+}
+
+function claimTree(t: Tree): void {
+  t.claims.length = 0;
+  for (const s of t.segs) if (!s.blocked) claimSeg(t, s);
+}
+
+function releaseTree(t: Tree): void {
+  for (const i of t.claims) if (occ[i]! > 0) occ[i] = occ[i]! - 1;
+  t.claims.length = 0;
+}
+
+reclaim = (): void => {
+  resetOcc();
+  for (const t of trees) claimTree(t);
+};
+resetOcc();
+
+// a seed settles into the nearest gap rather than straight under a canopy
+function freeX(x: number): number {
+  let best = x;
+  let bestScore = Infinity;
+  for (let k = 0; k < 12; k++) {
+    const cx = clamp(x + (worldRng() - 0.5) * 180, 30, W - 30);
+    let score = 0;
+    for (let y = groundY - 6; y > groundY - 160; y -= CELL) {
+      const i = cellAt(cx, y);
+      if (i >= 0) score += occ[i]!;
+    }
+    if (score < bestScore) { bestScore = score; best = cx; }
+    if (bestScore === 0) break;
+  }
+  return best;
+}
+
 function plant(g: Genome, x: number): void {
-  if (trees.length >= MAX_TREES) return;
-  trees.push(buildTree(g, clamp(x, 30, W - 30)));
+  const px = freeX(x);
+  const bin = clamp(Math.floor(px / BIN), 0, fertility.length - 1);
+  const fert = fertility[bin] ?? 0;
+  // crowded ground, or ground starved of ash, grows somewhat smaller trees — never a refused seed
+  const scale = clamp((0.8 + 0.2 * fert) * Math.sqrt(14 / (14 + trees.length)), 0.45, 1);
+  const t = buildTree(g, clamp(px, 30, W - 30), scale);
+  trees.push(t);
+  claimTree(t);
 }
 
 for (const fx of [0.22, 0.5, 0.78]) plant(sampleGenome(worldRng), W * fx);
@@ -312,7 +486,7 @@ function dissolve(t: Tree): void {
         vx: gauss(rng) * 18, vy: -20 - rng() * 40,
         rot: rng() * Math.PI, vr: gauss(rng) * 2,
         life: 1 + rng() * 0.6,
-        hue: t.g.hue + gauss(rng) * 10, sat: t.g.sat,
+        hue: t.g.hue + gauss(rng) * 10, sat: t.g.sat, flame: false,
       });
       return;
     }
@@ -325,29 +499,102 @@ function dissolve(t: Tree): void {
   sub(x0 - 4, y0 - 4, size + 8, 0);
 }
 
+// fire: the tree turns into squares at once — a quadtree of flame squares over its whole
+// shape, no wood left behind — which flicker, rise on hot air and settle as fertile ash
+function ignite(t: Tree): void {
+  t.burn = 0;
+  t.fire = [];
+  const rng = mulberry32((t.g.seed ^ 0x2545f491) >>> 0);
+  const { x0, y0, x1, y1 } = t.bbox;
+  const size = Math.max(x1 - x0, y1 - y0);
+  const cell = size / 13;
+  const sub = (x: number, y: number, s: number, depth: number): void => {
+    if (!intersects(t, x, y, x + s, y + s)) return;
+    if (s <= cell || (depth >= 1 && rng() < 0.5)) {
+      t.fire.push({ x: x + s / 2, y: y + s / 2, s, at: rng() * 0.05 });
+      return;
+    }
+    const q = s / 2;
+    sub(x, y, q, depth + 1);
+    sub(x + q, y, q, depth + 1);
+    sub(x, y + q, q, depth + 1);
+    sub(x + q, y + q, q, depth + 1);
+  };
+  sub(x0 - 4, y0 - 4, size + 8, 0);
+}
+
+// indeterminate plans keep budding new segments from their finished tips — bounded by the
+// sky, by the neighbours' wood and by a budget; most plans never do this at all
+const MAX_BUDS = 160;
+
+function keepGrowing(t: Tree, dt: number): void {
+  if (t.g.extra === 0 || t.burn >= 0 || t.budded >= MAX_BUDS || t.tips.length === 0) return;
+  if (worldRng() > 0.5 * t.g.extra * dt) return;
+  const cands: number[] = [];
+  for (const i of t.tips) {
+    const s = t.segs[i]!;
+    if (t.age > s.start + s.dur * 2) cands.push(i);
+  }
+  if (cands.length === 0) return;
+  const pi = cands[Math.floor(worldRng() * cands.length)]!;
+  const p = t.segs[pi]!;
+  const dir = Math.atan2(p.y2 - p.y1, p.x2 - p.x1) + gauss(worldRng) * ((t.g.angle * Math.PI) / 180) * 1.2;
+  const l = t.g.len * Math.pow(t.g.lenDecay, t.maxDepth) * (0.8 + worldRng() * 0.7);
+  const s: Seg = {
+    x1: p.x2, y1: p.y2, x2: p.x2 + Math.cos(dir) * l, y2: p.y2 + Math.sin(dir) * l,
+    depth: p.depth, parent: pi, blocked: false, start: t.age, dur: l / t.g.rate, tip: true,
+  };
+  if (hitsNeighbour(t.x, s)) return; // that air belongs to someone else: the tendril stops here
+  const sx = t.x + s.x2, sy = groundY + s.y2;
+  if (sx < 6 || sx > W - 6 || sy < 6) return; // out of the sky
+  t.segs.push(s);
+  (t.byDepth[s.depth] ??= []).push(s);
+  t.tips.push(t.segs.length - 1);
+  claimSeg(t, s);
+  t.budded++;
+  const bb = t.bbox;
+  bb.x0 = Math.min(bb.x0, s.x1, s.x2);
+  bb.x1 = Math.max(bb.x1, s.x1, s.x2);
+  bb.y0 = Math.min(bb.y0, s.y1, s.y2);
+  bb.y1 = Math.max(bb.y1, s.y1, s.y2);
+}
+
 // ---------- input ----------
 
 function ballAt(t: Tree, mx: number, my: number): Ball | null {
+  if (t.burn >= 0 || isDead(t)) return null; // no picking from dead or burning trees
   for (const b of t.balls) {
-    if (t.age < b.birth) continue;
+    if (t.age < b.birth + b.grow * 0.5) continue; // only grown balls can be knocked off
     const dx = t.x + b.x - mx, dy = groundY + b.y - my;
     if (dx * dx + dy * dy <= (b.r + 5) * (b.r + 5)) return b;
   }
   return null;
 }
 
-function treeAt(mx: number, my: number): Tree | null {
+// the tree whose wood is under the pointer — the real branches, not the bounding box
+function woodAt(mx: number, my: number): Tree | null {
   for (let i = trees.length - 1; i >= 0; i--) {
     const t = trees[i]!;
-    if (!isDead(t)) continue;
+    if (t.burn >= 0) continue; // nothing to click but fire
     const { x0, y0, x1, y1 } = t.bbox;
-    if (mx >= t.x + x0 - 6 && mx <= t.x + x1 + 6 && my >= groundY + y0 - 6 && my <= groundY + y1 + 6) return t;
+    if (mx < t.x + x0 - 6 || mx > t.x + x1 + 6 || my < groundY + y0 - 6 || my > groundY + y1 + 6) continue;
+    for (const s of t.segs) {
+      if (s.blocked || t.age < s.start) continue;
+      const p = clamp((t.age - s.start) / s.dur, 0, 1);
+      const ax = t.x + s.x1, ay = groundY + s.y1;
+      const bx = ax + (s.x2 - s.x1) * p, by = ay + (s.y2 - s.y1) * p;
+      const dx = bx - ax, dy = by - ay;
+      const len = dx * dx + dy * dy;
+      const u = len > 0 ? clamp(((mx - ax) * dx + (my - ay) * dy) / len, 0, 1) : 0;
+      const px = ax + dx * u - mx, py = ay + dy * u - my;
+      if (px * px + py * py <= 36) return t;
+    }
   }
   return null;
 }
 
 canvas.addEventListener('pointermove', (e) => {
-  const over = trees.some((t) => ballAt(t, e.clientX, e.clientY) !== null) || treeAt(e.clientX, e.clientY) !== null;
+  const over = trees.some((t) => ballAt(t, e.clientX, e.clientY) !== null) || woodAt(e.clientX, e.clientY) !== null;
   canvas.style.cursor = over ? 'pointer' : 'default';
 });
 
@@ -362,23 +609,31 @@ canvas.addEventListener('pointerdown', (e) => {
         seeds.push({
           x: t.x + b.x, y: groundY + b.y,
           vx: gauss(worldRng) * 90, vy: -40 - worldRng() * 60,
-          g: mutate(t.g),
+          g: mutate(t.g, i),
         });
       }
       return;
     }
   }
-  const dead = treeAt(mx, my);
-  if (dead !== null) {
-    dissolve(dead);
-    trees.splice(trees.indexOf(dead), 1);
-    plant(mutate(dead.g), dead.x); // a dead tree, clicked, plants its own successor
+  const hit = woodAt(mx, my);
+  if (hit === null) return;
+  if (isDead(hit)) {
+    dissolve(hit);
+    for (let k = 0; k < 4; k++) {
+      addAsh(hit.x + hit.bbox.x0 + worldRng() * (hit.bbox.x1 - hit.bbox.x0));
+    }
+    trees.splice(trees.indexOf(hit), 1);
+    releaseTree(hit); // its sky is free again
+    plant(mutate(hit.g), hit.x); // a dead tree, clicked, plants its own successor
+  } else if (hit.burn < 0) {
+    ignite(hit); // living wood, clicked, catches fire
   }
 });
 
 // ---------- drawing ----------
 
 function drawTree(t: Tree): void {
+  if (t.burn >= 0) return; // a burning tree is only fire squares, never wood
   const age = ageOf(t);
   const dead = isDead(t);
   const sat = t.g.sat * (1 - age);
@@ -391,8 +646,8 @@ function drawTree(t: Tree): void {
     ctx!.lineWidth = Math.max(0.5, (t.maxDepth - d) * 0.9 * (t.g.len / 9) * t.fit);
     ctx!.beginPath();
     for (const s of group) {
-      // the branch extends from its base; indeterminate tips keep going past full length
-      const p = clamp((t.age - s.start) / s.dur, 0, s.tip ? 2 : 1);
+      if (s.blocked) continue; // stopped by a neighbour: this one never grew
+      const p = clamp((t.age - s.start) / s.dur, 0, 1);
       if (p <= 0) continue;
       ctx!.moveTo(t.x + s.x1, groundY + s.y1);
       ctx!.lineTo(t.x + s.x1 + (s.x2 - s.x1) * p, groundY + s.y1 + (s.y2 - s.y1) * p);
@@ -401,15 +656,17 @@ function drawTree(t: Tree): void {
   }
   if (dead) return;
   for (const b of t.balls) {
-    if (t.age < b.birth) continue;
+    const grow = clamp((t.age - b.birth) / b.grow, 0, 1); // the ball swells slowly
+    if (grow <= 0) continue;
+    const r = b.r * grow;
     const x = t.x + b.x, y = groundY + b.y;
     ctx!.fillStyle = `hsl(${b.hue} 70% 55%)`;
     ctx!.beginPath();
-    ctx!.arc(x, y, b.r, 0, Math.PI * 2);
+    ctx!.arc(x, y, r, 0, Math.PI * 2);
     ctx!.fill();
     ctx!.fillStyle = 'rgba(255,255,255,0.55)';
     ctx!.beginPath();
-    ctx!.arc(x - b.r * 0.3, y - b.r * 0.35, b.r * 0.3, 0, Math.PI * 2);
+    ctx!.arc(x - r * 0.3, y - r * 0.35, r * 0.3, 0, Math.PI * 2);
     ctx!.fill();
   }
 }
@@ -425,9 +682,73 @@ function frame(now: number): void {
   ctx!.fillStyle = '#0b0e13';
   ctx!.fillRect(0, 0, W, H);
 
+  // the ground, and the ash that has settled on it
+  ctx!.fillStyle = '#151a22';
+  ctx!.fillRect(0, groundY, W, H - groundY);
+  for (const p of specks) {
+    ctx!.fillStyle = `hsla(${p.hue} 45% 55% / ${p.a})`;
+    ctx!.fillRect(p.x, p.y, 2, 2);
+  }
+
   for (const t of trees) {
     t.age += dt;
+
+    // fire: mature trees catch rarely, dry dead ones readily, and flames spread to neighbours
+    if (t.burn < 0 && t.age > t.maxEnd * 0.6) {
+      let p = 0.002 + t.g.burn * 0.02 + (isDead(t) ? 0.03 : 0);
+      for (const o of trees) {
+        if (o !== t && o.burn >= 0 && o.burn < 1 && Math.abs(o.x - t.x) < 170) p += 0.05;
+      }
+      if (worldRng() < p * dt) ignite(t);
+    }
+    if (t.burn >= 0 && t.burn < 1) {
+      t.burn += dt / 2; // the squares are lit at once and burn out in about two seconds
+      // every square is lit in the same instant, and each one lives a moment on hot air
+      for (let i = t.fire.length - 1; i >= 0; i--) {
+        const q = t.fire[i]!;
+        if (q.at > t.burn) continue;
+        t.fire.splice(i, 1);
+        flakes.push({
+          x: t.x + q.x, y: groundY + q.y, s: q.s,
+          vx: gauss(worldRng) * 16, vy: -26 - worldRng() * 40, // hot air lifts the fire
+          rot: 0, vr: 0, life: 0.45 + worldRng() * 1.15, hue: 0, sat: 100, flame: true,
+        });
+      }
+      if (t.burn >= 1) releaseTree(t); // the canopy is gone: its sky is free for whatever follows
+    }
+    keepGrowing(t, dt);
+    // a ripe ball sheds a seed now and then — the clearing feeds itself, clicks only speed it up
+    if (t.burn < 0 && !isDead(t)) {
+      for (const b of t.balls) {
+        if (t.age < b.birth + b.grow) continue;
+        if (worldRng() < 0.03 * dt) {
+          seeds.push({
+            x: t.x + b.x, y: groundY + b.y,
+            vx: gauss(worldRng) * 70, vy: -20 - worldRng() * 40,
+            g: mutate(t.g, 1 + Math.floor(worldRng() * 999)),
+          });
+        }
+      }
+    }
     drawTree(t);
+  }
+
+  // a burnt tree is nothing but fire squares and ash now: it leaves the world
+  for (let i = trees.length - 1; i >= 0; i--) {
+    if (trees[i]!.burn >= 1) trees.splice(i, 1);
+  }
+
+  // a dead tree nobody clicks dries out and returns to the ground on its own
+  for (let i = trees.length - 1; i >= 0; i--) {
+    const t = trees[i]!;
+    if (isDead(t) && t.age > t.g.life + 40) {
+      dissolve(t);
+      for (let k = 0; k < 6; k++) {
+        addAsh(t.x + t.bbox.x0 + worldRng() * (t.bbox.x1 - t.bbox.x0));
+      }
+      trees.splice(i, 1);
+      releaseTree(t);
+    }
   }
 
   for (let i = seeds.length - 1; i >= 0; i--) {
@@ -438,7 +759,7 @@ function frame(now: number): void {
     s.y += s.vy * dt;
     if (s.y >= groundY) {
       seeds.splice(i, 1);
-      plant(s.g, s.x);
+      plant(s.g, s.x); // every seed lands; crowding only makes it smaller
       continue;
     }
     ctx!.fillStyle = `hsl(${s.g.hue} ${s.g.sat}% 65%)`;
@@ -447,25 +768,60 @@ function frame(now: number): void {
     ctx!.fill();
   }
 
+  // ash drifting down from fires, settling to fertile ground
+  for (let i = ash.length - 1; i >= 0; i--) {
+    const a = ash[i]!;
+    a.vy += 120 * dt;
+    a.x += a.vx * dt + Math.sin(now / 400 + i) * 10 * dt;
+    a.y += a.vy * dt;
+    if (a.y >= groundY + 1) {
+      ash.splice(i, 1);
+      addAsh(a.x);
+      continue;
+    }
+    ctx!.fillStyle = 'hsla(30 35% 60% / 0.7)';
+    ctx!.fillRect(a.x, a.y, 2, 2);
+  }
+
   for (let i = flakes.length - 1; i >= 0; i--) {
     const f = flakes[i]!;
     f.life -= dt;
-    if (f.life <= 0) { flakes.splice(i, 1); continue; }
-    f.vy += 160 * dt;
+    if (f.life <= 0) {
+      flakes.splice(i, 1);
+      if (f.flame && worldRng() < 0.7) ash.push({ x: f.x, y: f.y, vx: gauss(worldRng) * 12, vy: 10 });
+      continue;
+    }
+    if (f.flame) {
+      f.vy -= 40 * dt; // hot air: fire squares rise
+      f.vy *= 1 - 1.5 * dt;
+      f.vx *= 1 - 1.2 * dt;
+    } else {
+      f.vy += 160 * dt;
+    }
     f.x += f.vx * dt;
     f.y += f.vy * dt;
     f.rot += f.vr * dt;
     ctx!.save();
-    ctx!.globalAlpha = clamp(f.life, 0, 1);
-    ctx!.translate(f.x, f.y);
-    ctx!.rotate(f.rot);
-    ctx!.fillStyle = `hsl(${f.hue} ${f.sat}% 40%)`;
-    ctx!.fillRect(-f.s / 2, -f.s / 2, f.s, f.s);
+    if (f.flame) {
+      // fire is always flamey: bright while young, then orange, then a dying red
+      const lf = clamp(f.life, 0, 1);
+      const flicker = 1 + 0.22 * Math.sin(now / 60 + f.x * 0.7);
+      ctx!.globalAlpha = clamp(lf * 1.5, 0, 1);
+      ctx!.fillStyle = `hsl(${10 + 45 * lf} 95% ${(28 + 34 * lf) * flicker}%)`;
+      const s = f.s * (0.55 + 0.45 * lf);
+      ctx!.fillRect(f.x - s / 2, f.y - s / 2, s, s);
+    } else {
+      ctx!.globalAlpha = clamp(f.life, 0, 1);
+      ctx!.translate(f.x, f.y);
+      ctx!.rotate(f.rot);
+      ctx!.fillStyle = `hsl(${f.hue} ${f.sat}% 40%)`;
+      ctx!.fillRect(-f.s / 2, -f.s / 2, f.s, f.s);
+    }
     ctx!.restore();
   }
 
   // keep the clearing alive: if everything is gone, a seed arrives on its own
-  if (trees.length === 0 && seeds.length === 0 && flakes.length === 0) {
+  if (trees.length === 0 && seeds.length === 0 && flakes.length === 0 && ash.length === 0) {
     if (emptySince < 0) emptySince = now;
     else if (now - emptySince > 2500) {
       plant(sampleGenome(worldRng), 60 + worldRng() * (W - 120));
