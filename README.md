@@ -2,13 +2,21 @@
 
 Day 7 of [Advent of AI Slop](https://advent-of-slop.quesma.com): a zenlike simulation of lifeforms growing.
 
-A template for [Advent of AI Slop](https://advent-of-slop.quesma.com): one small web page a day, 1 to 24 December
-2026, built with any AI tool and published on your own GitHub Pages. One copy of this template per day.
+Four plans of L-system trees — a slow conifer, a quick fern, a short-lived shrub, an alien — each with its own
+rewriting rule, growth speed and lifespan. They grow branch by branch, light a few christmas balls on their tips,
+and slowly fade as they age.
 
-1. **Use this template** (the green button above) to make your own copy. Owner: you. Visibility: public. Name: the
-   one shown behind the day's door, such as `advent-of-slop-01-living-fishtank`.
-2. Switch on publishing, as below.
-3. Tell your coding agent what you want to build, and give it the instructions shown next to the day's idea.
+- Click a **ball**: it bursts into seeds that fall and take root as new trees, each with slightly mutated
+  parameters — angles, lengths, speeds, hues.
+- Click a **dead, faded tree**: it dissolves into a quadtree of falling pixels and plants its own successor.
+
+## Sources
+
+None — the page draws everything itself on a canvas, from the rewriting rules in `src/main.ts`.
+
+## How it was made
+
+Claude (Anthropic) as the model, OpenCode as the agent, a few thousand tokens.
 
 ## Publishing
 
