@@ -1,4 +1,6 @@
-# My Advent of AI Slop entry
+# Seasonal foliage
+
+Day 7 of [Advent of AI Slop](https://advent-of-slop.quesma.com): a zenlike simulation of lifeforms growing.
 
 A template for [Advent of AI Slop](https://advent-of-slop.quesma.com): one small web page a day, 1 to 24 December
 2026, built with any AI tool and published on your own GitHub Pages. One copy of this template per day.
