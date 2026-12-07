@@ -1,5 +1,5 @@
-// Seasonal foliage — L-system trees that grow, fruit christmas balls, seed, age and dissolve.
-// Everything comes from a few rules: string rewriting, a turtle, a little noise, and mutation.
+// Seasonal foliage — L-system trees that grow from the ground up, fruit christmas balls,
+// seed, age and dissolve. String rewriting, a turtle with arrival times, noise, mutation.
 
 const app = document.querySelector<HTMLElement>('#app');
 if (app === null) throw new Error('Missing #app in index.html');
@@ -47,92 +47,123 @@ function gauss(rng: () => number): number {
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
-// ---------- the plans: simple rewriting rules, each with its own tempo and lifespan ----------
+// ---------- the plans: not four fixed species, one parametric grammar that generates them all ----------
+//
+// A genome carries the shape of the rewriting rule itself — how many segments in the
+// trunk chain, how many side branches, whether a continuing symbol X carries the growth,
+// whether turns double — plus geometry, tempo and ageing. Mutation nudges the numbers
+// and sometimes edits the grammar: +1 branch, a doubled turn, a switch of family.
 
-interface Species {
-  axiom: string;
-  rules: Record<string, string>;
-  iter: number;
+interface Genome {
+  // grammar
+  nF: number; // segments in the trunk chain of the rule
+  nB: number; // bracketed side branches in the rule (F families)
+  nx: number; // 0 = plain F rule; 2 or 3 = continuing symbol X carries growth (fern families)
+  dbl: number; // 0 or 1: turns may double (++ / --)
+  iter: number; // rewriting levels
+  extra: number; // extra levels grown past iter; indeterminate plans keep growing
+  // geometry and tempo
   angle: number; // degrees
   len: number; // base segment length, px
   lenDecay: number; // children shrink by this factor
-  growTime: number; // seconds to full growth
+  noise: number; // jitter on each turn
+  rate: number; // growth speed, px per second — a branch extends, it does not appear
   life: number; // seconds until fully faded
-  hue: number;
-  sat: number;
-}
-
-const SPECIES: Species[] = [
-  { // slow, long-lived conifer: narrow angles, many passes
-    axiom: 'F', rules: { F: 'F[+F]F[-F]F' }, iter: 4, angle: 21, len: 9, lenDecay: 0.82,
-    growTime: 22, life: 150, hue: 150, sat: 40,
-  },
-  { // quick fern: one rewriting symbol, fine tips
-    axiom: 'X', rules: { X: 'F[+X]F[-X]+X' }, iter: 7, angle: 19, len: 14, lenDecay: 0.9,
-    growTime: 9, life: 55, hue: 110, sat: 55,
-  },
-  { // busy shrub: wide angles, short life
-    axiom: 'F', rules: { F: 'FF-[-F+F+F]+[+F-F-F]' }, iter: 4, angle: 24, len: 8, lenDecay: 0.78,
-    growTime: 12, life: 40, hue: 80, sat: 50,
-  },
-  { // alien: five-way branching, strange hues, its own clock
-    axiom: 'F', rules: { F: 'F[++F][-F]F[+F]F' }, iter: 4, angle: 16, len: 8, lenDecay: 0.8,
-    growTime: 16, life: 90, hue: 280, sat: 45,
-  },
-];
-
-const BALL_HUES = [350, 42, 195, 320, 15];
-
-// A genome is a species plus its own slightly-off numbers; seeds mutate these.
-interface Genome {
-  species: number;
-  angle: number;
-  len: number;
-  lenDecay: number;
-  growTime: number;
-  life: number;
+  fadeStart: number; // fraction of life when fading begins
   hue: number;
   sat: number;
   seed: number;
 }
 
-function freshGenome(rng: () => number): Genome {
-  const s = Math.floor(rng() * SPECIES.length);
-  const sp = SPECIES[s]!;
+const pick = (rng: () => number, lo: number, hi: number): number =>
+  lo + Math.floor(rng() * (hi - lo + 1));
+
+function sampleGenome(rng: () => number): Genome {
   return {
-    species: s, angle: sp.angle, len: sp.len, lenDecay: sp.lenDecay,
-    growTime: sp.growTime, life: sp.life, hue: sp.hue, sat: sp.sat,
+    nF: pick(rng, 1, 3), nB: pick(rng, 1, 3), nx: rng() < 0.35 ? pick(rng, 2, 3) : 0,
+    dbl: rng() < 0.3 ? 1 : 0,
+    iter: pick(rng, 3, 6), extra: rng() < 0.3 ? pick(rng, 1, 2) : 0,
+    angle: 12 + rng() * 26, len: 6 + rng() * 8, lenDecay: 0.7 + rng() * 0.22,
+    noise: 0.02 + rng() * 0.1,
+    rate: 25 + rng() * 80, life: 40 + rng() * 180, fadeStart: 0.3 + rng() * 0.5,
+    hue: rng() * 360, sat: 30 + rng() * 45,
     seed: Math.floor(rng() * 1e9),
   };
 }
 
+// mutation rules: numbers drift by a Gaussian, grammar edits are rare single steps
 function mutate(g: Genome): Genome {
   const rng = mulberry32((g.seed * 7919 + 13) >>> 0);
   const m = (v: number, s: number, lo: number, hi: number): number =>
     clamp(v * (1 + gauss(rng) * s), lo, hi);
-  const growTime = m(g.growTime, 0.15, 4, 40);
+  const step = (v: number, lo: number, hi: number): number =>
+    rng() < 0.25 ? clamp(v + (rng() < 0.5 ? -1 : 1), lo, hi) : v;
+  let nx = g.nx;
+  if (rng() < 0.12) nx = nx === 0 ? 2 : nx === 3 ? 0 : nx + 1; // switch family, rarely
   return {
-    species: g.species,
-    angle: m(g.angle, 0.09, 8, 40),
+    nF: step(g.nF, 1, 3), nB: step(g.nB, 1, 3), nx,
+    dbl: rng() < 0.15 ? 1 - g.dbl : g.dbl,
+    iter: step(g.iter, 3, 7),
+    extra: rng() < 0.2 ? (rng() < 0.5 ? 0 : pick(rng, 1, 2)) : g.extra,
+    angle: m(g.angle, 0.09, 8, 45),
     len: m(g.len, 0.1, 4, 14),
     lenDecay: m(g.lenDecay, 0.05, 0.6, 0.95),
-    growTime,
-    life: Math.max(m(g.life, 0.15, 20, 240), growTime * 1.5),
+    noise: m(g.noise, 0.2, 0.01, 0.2),
+    rate: m(g.rate, 0.12, 12, 160),
+    life: m(g.life, 0.15, 25, 300),
+    fadeStart: m(g.fadeStart, 0.08, 0.2, 0.9),
     hue: (g.hue + gauss(rng) * 14 + 360) % 360,
     sat: m(g.sat, 0.1, 15, 85),
     seed: Math.floor(rng() * 1e9),
   };
 }
 
-// ---------- growing a tree: rewrite, then walk a turtle ----------
+const BALL_HUES = [350, 42, 195, 320, 15];
 
-interface Seg { x1: number; y1: number; x2: number; y2: number; depth: number; birth: number; }
+// the rule itself, written out from the genome
+function rulesFor(g: Genome): { axiom: string; rules: Record<string, string> } {
+  const rng = mulberry32((g.seed ^ 0x9e3779b9) >>> 0);
+  const turn = (i: number): string => {
+    const s = i % 2 === 0 ? '+' : '-';
+    return g.dbl === 1 && rng() < 0.4 ? s + s : s;
+  };
+  if (g.nx === 0) {
+    let out = '';
+    for (let i = 0; i < g.nF; i++) {
+      out += 'F';
+      if (i === 0) for (let b = 0; b < g.nB; b++) out += `[${turn(b)}F]`;
+    }
+    return { axiom: 'F', rules: { F: out } };
+  }
+  let out = '';
+  for (let i = 0; i < g.nx; i++) {
+    out += 'F';
+    out += i < g.nx - 1 ? `[${turn(i)}X]` : turn(i) + 'X';
+  }
+  return { axiom: 'X', rules: { X: out, F: 'F'.repeat(Math.max(1, g.nF - 1)) } };
+}
+
+// how fast the segment count multiplies per level, to keep the math tame
+function growthFactor(g: Genome): number {
+  return g.nx === 0 ? g.nF + g.nB : g.nx * (g.nF > 1 ? 2 : 1);
+}
+
+// ---------- growing a tree: rewrite, then walk a turtle that keeps time ----------
+
+interface Seg {
+  x1: number; y1: number; x2: number; y2: number;
+  depth: number;
+  start: number; // when this branch reaches this segment's base
+  dur: number; // how long it takes to extend to full length
+  tip: boolean; // an indeterminate plan's last tips keep extending
+}
 interface Ball { x: number; y: number; birth: number; hue: number; r: number; }
 
 interface Tree {
   g: Genome;
   x: number;
   age: number;
+  fit: number;
   segs: Seg[];
   byDepth: Seg[][];
   maxDepth: number;
@@ -140,56 +171,64 @@ interface Tree {
   bbox: { x0: number; y0: number; x1: number; y1: number };
 }
 
-function rewrite(sp: Species): string {
-  let s = sp.axiom;
-  for (let i = 0; i < sp.iter; i++) {
+function rewrite(g: Genome): { program: string; levels: number } {
+  const { axiom, rules } = rulesFor(g);
+  const b = Math.max(2, growthFactor(g));
+  let levels = g.iter + g.extra;
+  while (Math.pow(b, levels) > 10_000 && levels > 2) levels--; // cap the blow-up
+  let s = axiom;
+  for (let i = 0; i < levels; i++) {
     let out = '';
-    for (const c of s) out += sp.rules[c] ?? c;
+    for (const c of s) out += rules[c] ?? c;
     s = out;
     if (s.length > 120_000) break; // keep the math tame
   }
-  return s;
+  return { program: s, levels };
 }
 
 function buildTree(g: Genome, x: number): Tree {
-  const sp = SPECIES[g.species]!;
   const rng = mulberry32(g.seed);
-  const program = rewrite(sp);
+  const { program } = rewrite(g);
 
   const segs: Seg[] = [];
-  const stack: Array<{ x: number; y: number; a: number; d: number }> = [];
+  const stack: Array<{ x: number; y: number; a: number; d: number; t: number }> = [];
   let px = 0;
   let py = 0;
   let a = -Math.PI / 2;
   let d = 0;
+  let t = 0; // the turtle's clock: when it arrived here
   let maxDepth = 0;
 
   const step = (): number => g.len * Math.pow(g.lenDecay, d);
   for (const c of program) {
     if (c === 'F' || c === 'G') {
       const l = step();
-      const nx = px + Math.cos(a) * l;
-      const ny = py + Math.sin(a) * l;
-      const birth = (d / sp.iter) * g.growTime + rng() * 0.6;
-      segs.push({ x1: px, y1: py, x2: nx, y2: ny, depth: d, birth });
+      const qx = px + Math.cos(a) * l;
+      const qy = py + Math.sin(a) * l;
+      // deeper levels of an indeterminate plan grow slower; the tip never quite stops
+      const dur = (l / g.rate) * Math.pow(1.6, Math.max(0, d - g.iter));
+      segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, start: t, dur, tip: false });
+      t += dur; // the next segment in the chain starts where this one arrived
+      px = qx;
+      py = qy;
       if (d > maxDepth) maxDepth = d;
-      px = nx;
-      py = ny;
     } else if (c === 'f') {
       const l = step();
       px += Math.cos(a) * l;
       py += Math.sin(a) * l;
     } else if (c === '+' || c === '-') {
-      const turn = ((g.angle * (1 + gauss(rng) * 0.06)) * Math.PI) / 180;
+      const turn = ((g.angle * (1 + gauss(rng) * g.noise)) * Math.PI) / 180;
       a += c === '+' ? turn : -turn;
     } else if (c === '[') {
-      stack.push({ x: px, y: py, a, d });
+      stack.push({ x: px, y: py, a, d, t });
       d++;
     } else if (c === ']') {
       const s = stack.pop();
-      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; }
+      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; }
     }
   }
+
+  for (const s of segs) s.tip = g.extra > 0 && s.depth === maxDepth;
 
   const byDepth: Seg[][] = [];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -199,15 +238,15 @@ function buildTree(g: Genome, x: number): Tree {
     x1 = Math.max(x1, s.x1, s.x2); y1 = Math.max(y1, s.y1, s.y2);
   }
 
-  // fit the tree to the sky it has, never scale up
+  // fit the tree to the sky it has: shrink the giants, gently raise the runts
   const w = x1 - x0, h = y1 - y0;
-  const fit = Math.min(1, h > 0 ? (H * 0.62) / h : 1, w > 0 ? (W * 0.4) / w : 1);
-  if (fit < 1) {
+  const fit = Math.min(h > 0 ? (H * 0.62) / h : 1, w > 0 ? (W * 0.4) / w : 1, 2.2);
+  if (fit !== 1) {
     for (const s of segs) { s.x1 *= fit; s.y1 *= fit; s.x2 *= fit; s.y2 *= fit; }
     x0 *= fit; y0 *= fit; x1 *= fit; y1 *= fit;
   }
 
-  // christmas balls: a few of the finest tips, each lit on some time after growth
+  // christmas balls: a few of the finest tips, lit on some time after the tip finishes
   const tips = byDepth[maxDepth] ?? [];
   const balls: Ball[] = [];
   const nBalls = Math.min(4, Math.max(2, Math.floor(tips.length / 12)));
@@ -216,13 +255,13 @@ function buildTree(g: Genome, x: number): Tree {
     const tip = tips[i]!;
     balls.push({
       x: tip.x2, y: tip.y2,
-      birth: g.growTime + 2 + balls.length * (3 + rng() * 4),
+      birth: tip.start + tip.dur + 2 + balls.length * (3 + rng() * 4),
       hue: BALL_HUES[Math.floor(rng() * BALL_HUES.length)]!,
       r: 4 + rng() * 2.5,
     });
   }
 
-  return { g, x, age: 0, segs, byDepth, maxDepth, balls, bbox: { x0, y0, x1, y1 } };
+  return { g, x, age: 0, fit, segs, byDepth, maxDepth, balls, bbox: { x0, y0, x1, y1 } };
 }
 
 // ---------- the world ----------
@@ -242,9 +281,12 @@ function plant(g: Genome, x: number): void {
   trees.push(buildTree(g, clamp(x, 30, W - 30)));
 }
 
-for (const fx of [0.22, 0.5, 0.78]) plant(freshGenome(worldRng), W * fx);
+for (const fx of [0.22, 0.5, 0.78]) plant(sampleGenome(worldRng), W * fx);
 
-const ageOf = (t: Tree): number => clamp((t.age - t.g.growTime) / (t.g.life - t.g.growTime), 0, 1);
+const ageOf = (t: Tree): number => {
+  const start = t.g.life * t.g.fadeStart;
+  return clamp((t.age - start) / (t.g.life - start), 0, 1);
+};
 const isDead = (t: Tree): boolean => t.age >= t.g.life;
 
 // ---------- fractal dissolve: a quadtree of falling pixels ----------
@@ -346,12 +388,14 @@ function drawTree(t: Tree): void {
     const light = dead ? 16 : 34 + d * 3 - age * 14;
     const hue = dead ? 215 : t.g.hue;
     ctx!.strokeStyle = `hsl(${hue} ${dead ? 8 : sat}% ${light}%)`;
-    ctx!.lineWidth = Math.max(0.5, (t.maxDepth - d) * 0.9 * (t.g.len / 9));
+    ctx!.lineWidth = Math.max(0.5, (t.maxDepth - d) * 0.9 * (t.g.len / 9) * t.fit);
     ctx!.beginPath();
     for (const s of group) {
-      if (t.age < s.birth) continue;
+      // the branch extends from its base; indeterminate tips keep going past full length
+      const p = clamp((t.age - s.start) / s.dur, 0, s.tip ? 2 : 1);
+      if (p <= 0) continue;
       ctx!.moveTo(t.x + s.x1, groundY + s.y1);
-      ctx!.lineTo(t.x + s.x2, groundY + s.y2);
+      ctx!.lineTo(t.x + s.x1 + (s.x2 - s.x1) * p, groundY + s.y1 + (s.y2 - s.y1) * p);
     }
     ctx!.stroke();
   }
@@ -424,7 +468,7 @@ function frame(now: number): void {
   if (trees.length === 0 && seeds.length === 0 && flakes.length === 0) {
     if (emptySince < 0) emptySince = now;
     else if (now - emptySince > 2500) {
-      plant(freshGenome(worldRng), 60 + worldRng() * (W - 120));
+      plant(sampleGenome(worldRng), 60 + worldRng() * (W - 120));
       emptySince = -1;
     }
   } else {

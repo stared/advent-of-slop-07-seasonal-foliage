@@ -2,12 +2,13 @@
 
 Day 7 of [Advent of AI Slop](https://advent-of-slop.quesma.com): a zenlike simulation of lifeforms growing.
 
-Four plans of L-system trees — a slow conifer, a quick fern, a short-lived shrub, an alien — each with its own
-rewriting rule, growth speed and lifespan. They grow branch by branch, light a few christmas balls on their tips,
-and slowly fade as they age.
+There are no fixed species. One parametric grammar writes out each tree's L-system rule from its genome — trunk
+chain length, number of side branches, whether a continuing symbol carries the growth, doubled turns — plus angles,
+lengths, growth rate (branches extend from the ground up, they never appear), lifespan and when fading begins. Seeds
+mutate the numbers by a Gaussian and occasionally edit the grammar itself: a branch added, a turn doubled, a family
+switched. Some genomes are indeterminate — they keep rewriting and their tips never quite stop.
 
-- Click a **ball**: it bursts into seeds that fall and take root as new trees, each with slightly mutated
-  parameters — angles, lengths, speeds, hues.
+- Click a **ball**: it bursts into seeds that fall and take root as new trees, each a mutated descendant.
 - Click a **dead, faded tree**: it dissolves into a quadtree of falling pixels and plants its own successor.
 
 ## Sources
