@@ -525,11 +525,11 @@ function ignite(t: Tree): void {
 
 // indeterminate plans keep budding new segments from their finished tips — bounded by the
 // sky, by the neighbours' wood and by a budget; most plans never do this at all
-const MAX_BUDS = 160;
+const MAX_BUDS = 220;
 
 function keepGrowing(t: Tree, dt: number): void {
   if (t.g.extra === 0 || t.burn >= 0 || t.budded >= MAX_BUDS || t.tips.length === 0) return;
-  if (worldRng() > 0.5 * t.g.extra * dt) return;
+  if (worldRng() > 1.4 * t.g.extra * dt) return;
   const cands: number[] = [];
   for (const i of t.tips) {
     const s = t.segs[i]!;
@@ -539,7 +539,7 @@ function keepGrowing(t: Tree, dt: number): void {
   const pi = cands[Math.floor(worldRng() * cands.length)]!;
   const p = t.segs[pi]!;
   const dir = Math.atan2(p.y2 - p.y1, p.x2 - p.x1) + gauss(worldRng) * ((t.g.angle * Math.PI) / 180) * 1.2;
-  const l = t.g.len * Math.pow(t.g.lenDecay, t.maxDepth) * (0.8 + worldRng() * 0.7);
+  const l = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) * (0.75 + worldRng() * 0.55);
   const s: Seg = {
     x1: p.x2, y1: p.y2, x2: p.x2 + Math.cos(dir) * l, y2: p.y2 + Math.sin(dir) * l,
     depth: p.depth, parent: pi, blocked: false, start: t.age, dur: l / t.g.rate, tip: true,
@@ -741,7 +741,7 @@ function frame(now: number): void {
   // a dead tree nobody clicks dries out and returns to the ground on its own
   for (let i = trees.length - 1; i >= 0; i--) {
     const t = trees[i]!;
-    if (isDead(t) && t.age > t.g.life + 40) {
+    if (isDead(t) && t.age > t.g.life + 18) {
       dissolve(t);
       for (let k = 0; k < 6; k++) {
         addAsh(t.x + t.bbox.x0 + worldRng() * (t.bbox.x1 - t.bbox.x0));
@@ -749,6 +749,17 @@ function frame(now: number): void {
       trees.splice(i, 1);
       releaseTree(t);
     }
+  }
+
+  // wind always carries a seed in from beyond the clearing, richer ground catches more:
+  // the world can thin out, but it never runs empty
+  const avgFert = fertility.reduce((a, b) => a + b, 0) / fertility.length;
+  if (worldRng() < (0.03 + 0.12 * avgFert) * dt) {
+    const parent = trees.length > 0 ? trees[Math.floor(worldRng() * trees.length)]! : null;
+    seeds.push({
+      x: worldRng() * W, y: -8, vx: gauss(worldRng) * 30, vy: 10,
+      g: parent === null ? sampleGenome(worldRng) : mutate(parent.g, 1 + Math.floor(worldRng() * 999)),
+    });
   }
 
   for (let i = seeds.length - 1; i >= 0; i--) {
@@ -806,8 +817,8 @@ function frame(now: number): void {
       // fire is always flamey: bright while young, then orange, then a dying red
       const lf = clamp(f.life, 0, 1);
       const flicker = 1 + 0.22 * Math.sin(now / 60 + f.x * 0.7);
-      ctx!.globalAlpha = clamp(lf * 1.5, 0, 1);
-      ctx!.fillStyle = `hsl(${10 + 45 * lf} 95% ${(28 + 34 * lf) * flicker}%)`;
+      ctx!.globalAlpha = clamp(lf, 0, 1);
+      ctx!.fillStyle = `hsl(${16 + 42 * lf} 100% ${(46 + 22 * lf) * flicker}%)`;
       const s = f.s * (0.55 + 0.45 * lf);
       ctx!.fillRect(f.x - s / 2, f.y - s / 2, s, s);
     } else {
