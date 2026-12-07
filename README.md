@@ -19,7 +19,7 @@ quadtree of flame squares, no wood left behind — which flicker, rise on hot ai
 ground below. That ash is what the next seeds grow in.
 
 - Click a **ball**: it bursts into seeds that fall and take root as new trees, each a mutated descendant. Ripe balls
-  also shed seeds by themselves, and the wind always carries a few in from beyond the clearing.
+  also shed seeds by themselves.
 - Click a **living tree**: it catches fire.
 - Click a **dead, faded tree**: it dissolves into a quadtree of falling pixels and plants its own successor.
 

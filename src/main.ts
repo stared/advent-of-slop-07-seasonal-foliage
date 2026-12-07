@@ -24,8 +24,12 @@ function resize(): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   W = window.innerWidth;
   H = window.innerHeight;
+  // the bitmap is dpr times the viewport, so the element must be told its CSS size:
+  // without this a Retina screen shows the world twice as big, with the ground off the bottom
   canvas.width = Math.round(W * dpr);
   canvas.height = Math.round(H * dpr);
+  canvas.style.width = `${W}px`;
+  canvas.style.height = `${H}px`;
   ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
   groundY = H - 28;
   const next = new Float32Array(Math.ceil(W / BIN) + 1);
@@ -102,7 +106,7 @@ function sampleGenome(rng: () => number): Genome {
     nF: pick(rng, 1, 3), nB: pick(rng, 1, 3), nx: rng() < 0.35 ? pick(rng, 2, 3) : 0,
     dbl: rng() < 0.3 ? 1 : 0,
     iter: pick(rng, 3, 6), extra: rng() < 0.3 ? pick(rng, 1, 2) : 0,
-    angle: 12 + rng() * 26, len: 6 + rng() * 8, lenDecay: 0.7 + rng() * 0.22,
+    angle: 12 + rng() * 26, len: 7 + rng() * 9, lenDecay: 0.68 + rng() * 0.2,
     noise: 0.02 + rng() * 0.1,
     rate: 25 + rng() * 80, life: 40 + rng() * 180, fadeStart: 0.3 + rng() * 0.5,
     burn: rng() < 0.4 ? rng() : 0,
@@ -126,10 +130,10 @@ function mutate(g: Genome, salt = 0): Genome {
   const child = {
     nF: step(g.nF, 1, 3), nB: step(g.nB, 1, 3), nx,
     dbl: rng() < 0.2 ? 1 - g.dbl : g.dbl,
-    iter: step(g.iter, 3, 7),
+    iter: step(g.iter, 3, 6),
     extra: rng() < 0.25 ? (rng() < 0.5 ? 0 : pick(rng, 1, 2)) : g.extra,
     angle: m(g.angle, 0.18, 8, 45),
-    len: m(g.len, 0.25, 4, 14),
+    len: m(g.len, 0.25, 6, 17),
     lenDecay: m(g.lenDecay, 0.08, 0.6, 0.95),
     noise: m(g.noise, 0.3, 0.01, 0.2),
     rate: m(g.rate, 0.3, 12, 160),
@@ -210,27 +214,58 @@ interface Tree {
   bbox: { x0: number; y0: number; x1: number; y1: number };
 }
 
-function rewrite(g: Genome): { program: string; levels: number } {
+// how many segments a tree may carry before it stops being a tree and becomes a smudge
+const MAX_SEGS = 600;
+
+const countF = (s: string): number => {
+  let n = 0;
+  for (const c of s) if (c === 'F') n++;
+  return n;
+};
+
+// how deep to rewrite: the genome asks, the blow-up and the density answer
+function rewrite(g: Genome, cap: number): { program: string; levels: number } {
   const { axiom, rules } = rulesFor(g);
   const b = Math.max(2, growthFactor(g));
-  let levels = g.iter + g.extra;
-  while (Math.pow(b, levels) > 10_000 && levels > 2) levels--; // cap the blow-up
   let s = axiom;
-  for (let i = 0; i < levels; i++) {
+  const grow = (): void => {
     let out = '';
     for (const c of s) out += rules[c] ?? c;
     s = out;
+  };
+
+  let done = 0;
+  while (done < cap && done < 10) {
+    if (done >= 2 && countF(s) * b > MAX_SEGS) break; // another level would be unreadable
+    grow();
+    done++;
     if (s.length > 120_000) break; // keep the math tame
   }
-  return { program: s, levels };
+  // a plan that comes out too plain gets another pass or two: richness decides the depth,
+  // not the number in the genome alone — as long as it stays readable
+  while (countF(s) < 240 && done < 8 && countF(s) * b <= MAX_SEGS && s.length < 60_000) {
+    grow();
+    done++;
+  }
+  return { program: s, levels: done };
 }
 
-function buildTree(g: Genome, x: number, scale = 1): Tree {
+interface Built {
+  segs: Seg[];
+  byDepth: Seg[][];
+  maxDepth: number;
+  fit: number;
+  minLen: number; // the finest twig, as it will be drawn
+  levels: number;
+}
+
+// rewrite, then walk a turtle that keeps time: every segment knows when it starts and ends
+function walk(g: Genome, scale: number, cap: number): Built {
   const rng = mulberry32(g.seed);
-  const { program } = rewrite(g);
+  const { program, levels } = rewrite(g, cap);
 
   const segs: Seg[] = [];
-  const stack: Array<{ x: number; y: number; a: number; d: number; t: number; last: number }> = [];
+  const stack: Array<{ x: number; y: number; a: number; d: number; t: number; last: number; ground: boolean }> = [];
   let px = 0;
   let py = 0;
   let a = -Math.PI / 2;
@@ -238,34 +273,44 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
   let t = 0; // the turtle's clock: when it arrived here
   let last = -1; // the segment the next one grows out of
   let maxDepth = 0;
+  let ground = false; // this chain has reached the soil: it ends there, it never grows through it
 
   const step = (): number => g.len * Math.pow(g.lenDecay, d);
   for (const c of program) {
     if (c === 'F' || c === 'G') {
       const l = step();
-      const qx = px + Math.cos(a) * l;
-      const qy = py + Math.sin(a) * l;
+      let qx = px + Math.cos(a) * l;
+      let qy = py + Math.sin(a) * l;
+      if (qy > 0) { // cut the twig at the ground line, do not bury the branch under it
+        const k = py < 0 ? -py / (qy - py) : 0;
+        qx = px + (qx - px) * k;
+        qy = 0;
+      }
       // deeper levels of an indeterminate plan grow slower; the tip never quite stops
       const dur = (l / g.rate) * Math.pow(1.6, Math.max(0, d - g.iter));
-      segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, parent: last, blocked: false, start: t, dur, tip: false });
-      t += dur; // the next segment in the chain starts where this one arrived
-      last = segs.length - 1;
+      if (!ground && Math.hypot(qx - px, qy - py) > 0.05) {
+        segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, parent: last, blocked: false, start: t, dur, tip: false });
+        t += dur; // the next segment in the chain starts where this one arrived
+        last = segs.length - 1;
+      }
       px = qx;
       py = qy;
+      if (py >= 0) ground = true;
       if (d > maxDepth) maxDepth = d;
     } else if (c === 'f') {
       const l = step();
       px += Math.cos(a) * l;
-      py += Math.sin(a) * l;
+      py = Math.min(0, py + Math.sin(a) * l);
+      if (py >= 0) ground = true;
     } else if (c === '+' || c === '-') {
       const turn = ((g.angle * (1 + gauss(rng) * g.noise)) * Math.PI) / 180;
       a += c === '+' ? turn : -turn;
     } else if (c === '[') {
-      stack.push({ x: px, y: py, a, d, t, last });
+      stack.push({ x: px, y: py, a, d, t, last, ground });
       d++;
     } else if (c === ']') {
       const s = stack.pop();
-      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; last = s.last; }
+      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; last = s.last; ground = s.ground; }
     }
   }
 
@@ -282,11 +327,24 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
   // fit the tree to the sky it has: shrink the giants, gently raise the runts,
   // and shrink further when the ground is crowded or starved of ash
   const w = x1 - x0, h = y1 - y0;
-  const fit = Math.min(h > 0 ? (H * 0.66) / h : 1, w > 0 ? (W * 0.42) / w : 1, 2.6) * scale;
+  const fit = Math.min(h > 0 ? (H * 0.75) / h : 1, w > 0 ? (W * 0.5) / w : 1, 3.2) * scale;
   if (fit !== 1) {
     for (const s of segs) { s.x1 *= fit; s.y1 *= fit; s.x2 *= fit; s.y2 *= fit; }
-    x0 *= fit; y0 *= fit; x1 *= fit; y1 *= fit;
   }
+
+  let minLen = Infinity;
+  for (const s of segs) minLen = Math.min(minLen, Math.hypot(s.x2 - s.x1, s.y2 - s.y1));
+  return { segs, byDepth, maxDepth, fit, minLen, levels };
+}
+
+function buildTree(g: Genome, x: number, scale = 1): Tree {
+  let built = walk(g, scale, g.iter + g.extra);
+  // a tree whose finest twig is thinner than a pixel is a smudge, not a tree:
+  // rewrite it one level shallower until every branch can be seen
+  for (let tries = 0; tries < 3 && built.minLen < 3 && built.levels > 2; tries++)
+    built = walk(g, scale, built.levels - 1);
+  const { segs, byDepth, maxDepth, fit } = built;
+  const rng = mulberry32((g.seed ^ 0x9e3779b9) >>> 0); // fruiting choices, separate from the turtle's
 
   // no tree grows through another: a branch that would touch a neighbour's wood stops,
   // and everything beyond it stops with it; the trunk (depth 0) always establishes
@@ -298,7 +356,7 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
   // christmas balls: spread over the canopy by farthest-point sampling —
   // program order is depth-first, so striding tips would clump them on one branch
   let maxEnd = 0;
-  x0 = Infinity; y0 = Infinity; x1 = -Infinity; y1 = -Infinity;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const s of segs) {
     if (s.blocked) continue;
     maxEnd = Math.max(maxEnd, s.start + s.dur);
@@ -444,7 +502,7 @@ function freeX(x: number): number {
   return best;
 }
 
-function plant(g: Genome, x: number): void {
+function plant(g: Genome, x: number): Tree {
   const px = freeX(x);
   const bin = clamp(Math.floor(px / BIN), 0, fertility.length - 1);
   const fert = fertility[bin] ?? 0;
@@ -453,9 +511,14 @@ function plant(g: Genome, x: number): void {
   const t = buildTree(g, clamp(px, 30, W - 30), scale);
   trees.push(t);
   claimTree(t);
+  return t;
 }
 
-for (const fx of [0.22, 0.5, 0.78]) plant(sampleGenome(worldRng), W * fx);
+// the clearing is already a clearing when the page opens: the first trees are well started
+for (const fx of [0.12, 0.3, 0.5, 0.7, 0.88]) {
+  const t = plant(sampleGenome(worldRng), W * fx);
+  t.age += t.maxEnd * 0.35;
+}
 
 const ageOf = (t: Tree): number => {
   const start = t.g.life * t.g.fadeStart;
@@ -477,7 +540,7 @@ function dissolve(t: Tree): void {
   const rng = mulberry32((t.g.seed ^ 0x5f3759df) >>> 0);
   const { x0, y0, x1, y1 } = t.bbox;
   const size = Math.max(x1 - x0, y1 - y0);
-  const cell = size / 32; // finest pixel
+  const cell = clamp(size / 32, 4, 12); // finest pixel
   const sub = (x: number, y: number, s: number, depth: number): void => {
     if (!intersects(t, x, y, x + s, y + s)) return;
     if (s <= cell || (depth >= 2 && rng() < 0.35)) {
@@ -507,10 +570,42 @@ function ignite(t: Tree): void {
   const rng = mulberry32((t.g.seed ^ 0x2545f491) >>> 0);
   const { x0, y0, x1, y1 } = t.bbox;
   const size = Math.max(x1 - x0, y1 - y0);
-  const cell = size / 13;
+  // squares small enough to trace the wood, but never dust: a fixed pixel range, not a share of the tree
+  const cell = clamp(size / 22, 5, 15);
+  const bx = x0 - 4, by = y0 - 4, box = size + 8;
+  const n = Math.max(2, Math.ceil(box / cell));
+  const row = n + 1;
+
+  // stamp this tree's own wood into a grid, then read any square out of it in one step:
+  // the flame keeps the shape of the tree instead of filling its box
+  const grid = new Int32Array(row * row);
+  for (const s of t.segs) {
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    const steps = Math.max(1, Math.ceil(len / (cell / 2)));
+    for (let k = 0; k <= steps; k++) {
+      const u = k / steps;
+      const cx = clamp(Math.floor((s.x1 + (s.x2 - s.x1) * u - bx) / cell), 0, n - 1);
+      const cy = clamp(Math.floor((s.y1 + (s.y2 - s.y1) * u - by) / cell), 0, n - 1);
+      grid[(cy + 1) * row + cx + 1] = 1;
+    }
+  }
+  for (let y = 0; y < n; y++)
+    for (let x = 0; x < n; x++) {
+      const i = (y + 1) * row + x + 1;
+      grid[i] = grid[i]! + grid[i - 1]! + grid[i - row]! - grid[i - row - 1]!;
+    }
+  const wood = (x: number, y: number, s: number): boolean => {
+    const ax = clamp(Math.floor((x - bx) / cell), 0, n);
+    const ay = clamp(Math.floor((y - by) / cell), 0, n);
+    const cx = clamp(Math.ceil((x + s - bx) / cell), 0, n);
+    const cy = clamp(Math.ceil((y + s - by) / cell), 0, n);
+    if (ax >= cx || ay >= cy) return false;
+    return grid[cy * row + cx]! - grid[ay * row + cx]! - grid[cy * row + ax]! + grid[ay * row + ax]! > 0;
+  };
+
   const sub = (x: number, y: number, s: number, depth: number): void => {
-    if (!intersects(t, x, y, x + s, y + s)) return;
-    if (s <= cell || (depth >= 1 && rng() < 0.5)) {
+    if (!wood(x, y, s)) return;
+    if (s <= cell || (depth >= 3 && rng() < 0.35)) {
       t.fire.push({ x: x + s / 2, y: y + s / 2, s, at: rng() * 0.05 });
       return;
     }
@@ -546,7 +641,7 @@ function keepGrowing(t: Tree, dt: number): void {
   };
   if (hitsNeighbour(t.x, s)) return; // that air belongs to someone else: the tendril stops here
   const sx = t.x + s.x2, sy = groundY + s.y2;
-  if (sx < 6 || sx > W - 6 || sy < 6) return; // out of the sky
+  if (sx < 6 || sx > W - 6 || sy < 6 || s.y2 > 0) return; // out of the sky, or into the ground
   t.segs.push(s);
   (t.byDepth[s.depth] ??= []).push(s);
   t.tips.push(t.segs.length - 1);
@@ -643,7 +738,11 @@ function drawTree(t: Tree): void {
     const light = dead ? 16 : 34 + d * 3 - age * 14;
     const hue = dead ? 215 : t.g.hue;
     ctx!.strokeStyle = `hsl(${hue} ${dead ? 8 : sat}% ${light}%)`;
-    ctx!.lineWidth = Math.max(0.5, (t.maxDepth - d) * 0.9 * (t.g.len / 9) * t.fit);
+    // line weight is the branch's own thickness: a tree shrunk to fit the sky is still wood
+    ctx!.lineWidth = Math.max(
+      1,
+      Math.max(1.1, (t.maxDepth - d + 1) * 0.7 * (t.g.len / 9)) * Math.min(1.5, Math.max(0.55, Math.sqrt(t.fit))),
+    );
     ctx!.beginPath();
     for (const s of group) {
       if (s.blocked) continue; // stopped by a neighbour: this one never grew
@@ -751,17 +850,6 @@ function frame(now: number): void {
     }
   }
 
-  // wind always carries a seed in from beyond the clearing, richer ground catches more:
-  // the world can thin out, but it never runs empty
-  const avgFert = fertility.reduce((a, b) => a + b, 0) / fertility.length;
-  if (worldRng() < (0.03 + 0.12 * avgFert) * dt) {
-    const parent = trees.length > 0 ? trees[Math.floor(worldRng() * trees.length)]! : null;
-    seeds.push({
-      x: worldRng() * W, y: -8, vx: gauss(worldRng) * 30, vy: 10,
-      g: parent === null ? sampleGenome(worldRng) : mutate(parent.g, 1 + Math.floor(worldRng() * 999)),
-    });
-  }
-
   for (let i = seeds.length - 1; i >= 0; i--) {
     const s = seeds[i]!;
     s.vy += 260 * dt; // gravity
@@ -814,12 +902,12 @@ function frame(now: number): void {
     f.rot += f.vr * dt;
     ctx!.save();
     if (f.flame) {
-      // fire is always flamey: bright while young, then orange, then a dying red
+      // fire is always flamey: white-hot while young, then gold, then a dying red — never wood-brown
       const lf = clamp(f.life, 0, 1);
       const flicker = 1 + 0.22 * Math.sin(now / 60 + f.x * 0.7);
-      ctx!.globalAlpha = clamp(lf, 0, 1);
-      ctx!.fillStyle = `hsl(${16 + 42 * lf} 100% ${(46 + 22 * lf) * flicker}%)`;
-      const s = f.s * (0.55 + 0.45 * lf);
+      ctx!.globalAlpha = clamp(lf * 2.2, 0, 1);
+      ctx!.fillStyle = `hsl(${18 + 34 * lf} 100% ${(58 + 18 * lf) * flicker}%)`;
+      const s = f.s * (0.35 + 0.65 * lf);
       ctx!.fillRect(f.x - s / 2, f.y - s / 2, s, s);
     } else {
       ctx!.globalAlpha = clamp(f.life, 0, 1);
