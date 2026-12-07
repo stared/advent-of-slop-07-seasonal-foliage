@@ -93,6 +93,7 @@ interface Genome {
   life: number; // seconds until fully faded
   fadeStart: number; // fraction of life when fading begins
   burn: number; // 0..1 flammability: how readily the tree catches fire
+  flex: number; // how readily the wood bends under the weight it carries
   hue: number;
   sat: number;
   seed: number;
@@ -110,6 +111,7 @@ function sampleGenome(rng: () => number): Genome {
     noise: 0.02 + rng() * 0.1,
     rate: 25 + rng() * 80, life: 40 + rng() * 180, fadeStart: 0.3 + rng() * 0.5,
     burn: rng() < 0.4 ? rng() : 0,
+    flex: 0.35 + rng() * rng() * 2.6,
     hue: rng() * 360, sat: 30 + rng() * 45,
     seed: Math.floor(rng() * 1e9),
   };
@@ -140,6 +142,7 @@ function mutate(g: Genome, salt = 0): Genome {
     life: m(g.life, 0.25, 25, 300),
     fadeStart: m(g.fadeStart, 0.12, 0.2, 0.9),
     burn: clamp(g.burn + gauss(rng) * 0.15 * s, 0, 1),
+    flex: m(g.flex, 0.3, 0.15, 3.5),
     hue: (g.hue + gauss(rng) * 40 * s + 360) % 360,
     sat: m(g.sat, 0.15, 15, 85),
     seed: Math.floor(rng() * 1e9),
@@ -186,25 +189,34 @@ function growthFactor(g: Genome): number {
 // ---------- growing a tree: rewrite, then walk a turtle that keeps time ----------
 
 interface Seg {
-  x1: number; y1: number; x2: number; y2: number;
+  x1: number; y1: number; x2: number; y2: number; // where it would be if the wood were rigid
   depth: number;
   parent: number; // the segment this one grows from, -1 for the trunk's first
   blocked: boolean; // stopped by a neighbour's canopy: it never grows
   start: number; // when this branch reaches this segment's base
   dur: number; // how long it takes to extend to full length
   tip: boolean; // an indeterminate plan's last tips keep extending
+  tint: number; // 0..4: this twig's own shade, so no two segments match exactly
+  rel: number; // its direction measured against the parent's direction
+  len: number; // its own length, px
+  mass: number; // what it weighs: length times thickness
+  ext: number; // how far it has lengthened past its plan: 1 .. EXT_MAX
+  frozen: boolean; // it pressed against a neighbour's wood and will not push further
+  hold: number; // Infinity until a neighbour stops it mid-extension: then, the age it stopped at
+  cut: number; // how far this branch may reach: its planned air, shortened for good by the soil or a neighbour
 }
-interface Ball { x: number; y: number; birth: number; grow: number; hue: number; r: number; }
+interface Ball { x: number; y: number; seg: number; birth: number; grow: number; hue: number; r: number; }
 
 interface Tree {
   g: Genome;
+  id: number; // who owns which sky cells: the grid stores this, so territory cannot change hands
   x: number;
   age: number;
   fit: number;
   maxEnd: number; // when the last segment finishes extending
   burn: number; // -1 = not burning; 0..1 = how far the flame front has climbed
   segs: Seg[];
-  byDepth: Seg[][];
+  byDepth: number[][]; // segment indices per depth: one stroke style per depth
   maxDepth: number;
   balls: Ball[];
   claims: number[]; // the sky cells this tree occupies
@@ -212,6 +224,21 @@ interface Tree {
   budded: number; // how many new segments it has grown since
   fire: FireSq[]; // when burning: the quadtree of flame squares still to be lit
   bbox: { x0: number; y0: number; x1: number; y1: number };
+  // ---------- the mechanics: wood carries weight, weight bends wood ----------
+  kids: number[][]; // kids[i]: the segments hanging off segment i
+  stiff: number[]; // how hard each joint is to bend: thickness to the fourth, over length
+  bend: number[]; // the angle each joint has given way to, so far
+  load: number[]; // the weight a joint carries, and the turning effect it has about that joint
+  mom: number[];
+  ballM: number[]; // the glass balls hanging off each segment weigh the most per pixel
+  ex: number[]; // where a segment actually ends once its joints have bent and it has lengthened
+  ey: number[];
+  ang: number[]; // and the direction it actually points
+  // the angle a joint rests at against a neighbour: while a branch leans on another tree's
+  // wood, its own weight may not push it further in that direction, so the joint stays put
+  // against the branch it leans on instead of creeping in and being pushed back every frame
+  restLo: number[];
+  restHi: number[];
 }
 
 // how many segments a tree may carry before it stops being a tree and becomes a smudge
@@ -252,7 +279,7 @@ function rewrite(g: Genome, cap: number): { program: string; levels: number } {
 
 interface Built {
   segs: Seg[];
-  byDepth: Seg[][];
+  byDepth: number[][]; // segment indices per depth
   maxDepth: number;
   fit: number;
   minLen: number; // the finest twig, as it will be drawn
@@ -265,13 +292,14 @@ function walk(g: Genome, scale: number, cap: number): Built {
   const { program, levels } = rewrite(g, cap);
 
   const segs: Seg[] = [];
-  const stack: Array<{ x: number; y: number; a: number; d: number; t: number; last: number; ground: boolean }> = [];
+  const stack: Array<{ x: number; y: number; a: number; d: number; t: number; last: number; lastA: number; ground: boolean }> = [];
   let px = 0;
   let py = 0;
   let a = -Math.PI / 2;
   let d = 0;
   let t = 0; // the turtle's clock: when it arrived here
   let last = -1; // the segment the next one grows out of
+  let lastA = a; // and the direction it points: a child stores its turn against that
   let maxDepth = 0;
   let ground = false; // this chain has reached the soil: it ends there, it never grows through it
 
@@ -289,9 +317,15 @@ function walk(g: Genome, scale: number, cap: number): Built {
       // deeper levels of an indeterminate plan grow slower; the tip never quite stops
       const dur = (l / g.rate) * Math.pow(1.6, Math.max(0, d - g.iter));
       if (!ground && Math.hypot(qx - px, qy - py) > 0.05) {
-        segs.push({ x1: px, y1: py, x2: qx, y2: qy, depth: d, parent: last, blocked: false, start: t, dur, tip: false });
+        segs.push({
+          x1: px, y1: py, x2: qx, y2: qy, depth: d, parent: last, blocked: false,
+          start: t, dur, tip: false, tint: Math.floor(rng() * 5),
+          rel: a - lastA, len: Math.hypot(qx - px, qy - py), mass: 0, ext: 1, frozen: false, hold: Infinity,
+          cut: Math.hypot(qx - px, qy - py) * EXT_MAX,
+        });
         t += dur; // the next segment in the chain starts where this one arrived
         last = segs.length - 1;
+        lastA = a;
       }
       px = qx;
       py = qy;
@@ -306,30 +340,30 @@ function walk(g: Genome, scale: number, cap: number): Built {
       const turn = ((g.angle * (1 + gauss(rng) * g.noise)) * Math.PI) / 180;
       a += c === '+' ? turn : -turn;
     } else if (c === '[') {
-      stack.push({ x: px, y: py, a, d, t, last, ground });
+      stack.push({ x: px, y: py, a, d, t, last, lastA, ground });
       d++;
     } else if (c === ']') {
       const s = stack.pop();
-      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; last = s.last; ground = s.ground; }
+      if (s !== undefined) { px = s.x; py = s.y; a = s.a; d = s.d; t = s.t; last = s.last; lastA = s.lastA; ground = s.ground; }
     }
   }
 
   for (const s of segs) s.tip = g.extra > 0 && s.depth === maxDepth;
 
-  const byDepth: Seg[][] = [];
+  const byDepth: number[][] = [];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const s of segs) {
-    (byDepth[s.depth] ??= []).push(s);
+  segs.forEach((s, i) => {
+    (byDepth[s.depth] ??= []).push(i);
     x0 = Math.min(x0, s.x1, s.x2); y0 = Math.min(y0, s.y1, s.y2);
     x1 = Math.max(x1, s.x1, s.x2); y1 = Math.max(y1, s.y1, s.y2);
-  }
+  });
 
   // fit the tree to the sky it has: shrink the giants, gently raise the runts,
   // and shrink further when the ground is crowded or starved of ash
   const w = x1 - x0, h = y1 - y0;
   const fit = Math.min(h > 0 ? (H * 0.75) / h : 1, w > 0 ? (W * 0.5) / w : 1, 3.2) * scale;
   if (fit !== 1) {
-    for (const s of segs) { s.x1 *= fit; s.y1 *= fit; s.x2 *= fit; s.y2 *= fit; }
+    for (const s of segs) { s.x1 *= fit; s.y1 *= fit; s.x2 *= fit; s.y2 *= fit; s.len *= fit; }
   }
 
   let minLen = Infinity;
@@ -347,10 +381,12 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
   const rng = mulberry32((g.seed ^ 0x9e3779b9) >>> 0); // fruiting choices, separate from the turtle's
 
   // no tree grows through another: a branch that would touch a neighbour's wood stops,
-  // and everything beyond it stops with it; the trunk (depth 0) always establishes
+  // and everything beyond it stops with it. even the base is stopped — a seed whose trunk
+  // would push up through a neighbour's crown is a seed in the shade, and the planter
+  // answers that by growing it smaller until the trunk finds the gap
   for (const s of segs) {
     if (s.parent >= 0 && segs[s.parent]!.blocked) s.blocked = true;
-    else if (s.depth > 0 && hitsNeighbour(x, s)) s.blocked = true;
+    else if (hitsNeighbour(x, s)) s.blocked = true;
   }
 
   // christmas balls: spread over the canopy by farthest-point sampling —
@@ -364,7 +400,7 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
     x1 = Math.max(x1, s.x1, s.x2); y1 = Math.max(y1, s.y1, s.y2);
   }
   if (!isFinite(x0)) { x0 = y0 = x1 = y1 = 0; }
-  const tips = (byDepth[maxDepth] ?? []).filter((s) => !s.blocked);
+  const tipSegs = (byDepth[maxDepth] ?? []).map((i) => segs[i]!).filter((s) => !s.blocked);
   // an indeterminate plan keeps growing from its outermost tips: every leaf may bud again
   const tipIdx: number[] = [];
   if (g.extra > 0) {
@@ -376,13 +412,13 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
     });
   }
   const balls: Ball[] = [];
-  if (tips.length > 0) {
-    const nBalls = Math.min(4, Math.max(2, Math.floor(tips.length / 12)));
-    const chosen: Seg[] = [tips[Math.floor(rng() * tips.length)]!];
+  if (tipSegs.length > 0) {
+    const nBalls = Math.min(4, Math.max(2, Math.floor(tipSegs.length / 12)));
+    const chosen: Seg[] = [tipSegs[Math.floor(rng() * tipSegs.length)]!];
     while (chosen.length < nBalls) {
       let best: Seg | null = null;
       let bestD = -1;
-      for (const s of tips) {
+      for (const s of tipSegs) {
         let d = Infinity;
         for (const c of chosen) {
           const dx = s.x2 - c.x2, dy = s.y2 - c.y2;
@@ -396,7 +432,7 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
     for (const tip of chosen) {
       const tipEnd = tip.start + tip.dur;
       balls.push({
-        x: tip.x2, y: tip.y2,
+        x: tip.x2, y: tip.y2, seg: segs.indexOf(tip),
         // usually the tree finishes growing before fruiting; sometimes it fruits early
         birth: (rng() < 0.8 ? Math.max(maxEnd, tipEnd) : tipEnd) + 2 + balls.length * (3 + rng() * 4),
         grow: 5 + rng() * 5, // the ball itself swells slowly
@@ -406,10 +442,249 @@ function buildTree(g: Genome, x: number, scale = 1): Tree {
     }
   }
 
-  return {
-    g, x, age: 0, fit, maxEnd, burn: -1, segs, byDepth, maxDepth, balls,
+  // ---------- the mechanics of this tree: who hangs off whom, and how stiff each joint is ----------
+  const n = segs.length;
+  const kids: number[][] = [];
+  for (let i = 0; i < n; i++) kids.push([]);
+  segs.forEach((s, i) => { if (s.parent >= 0) kids[s.parent]!.push(i); });
+  const stiff: number[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = segs[i]!;
+    const th = (maxDepth - s.depth + 1) * (s.len / 9) + 0.5; // its own thickness, px
+    s.mass = s.len * th; // weight: length times thickness
+    stiff[i] = (th * th * th * th) / Math.max(1, s.len); // a beam resists bending as thickness^4 / length
+  }
+
+  const t: Tree = {
+    g, id: treeSeq++, x, age: 0, fit, maxEnd, burn: -1, segs, byDepth, maxDepth, balls,
     claims: [], tips: tipIdx, budded: 0, fire: [], bbox: { x0, y0, x1, y1 },
+    kids, stiff,
+    bend: new Array(n).fill(0), load: new Array(n).fill(0), mom: new Array(n).fill(0),
+    ballM: new Array(n).fill(0),
+    ex: new Array(n).fill(0), ey: new Array(n).fill(0), ang: new Array(n).fill(0),
+    restLo: new Array(n).fill(-FREE), restHi: new Array(n).fill(FREE),
   };
+  physics(t, 0); // it starts rigid and sags as soon as it has weight to carry
+  return t;
+}
+
+// ---------- the mechanics: weight bends wood, and wood never really stops ----------
+
+// gravity in the units this model uses — the moment a joint carries, over its stiffness.
+// tuned so a trunk barely gives and a ball-loaded twig droops right down
+const GRAV = 1 / 26000;
+const EXT_MAX = 2; // a segment may at most double the length its plan gave it
+const BEND_RATE = 1.5; // rad/s: the fastest a joint may ever swing — wood gives way, it never teleports
+const FREE = 9; // a joint's resting bound this far out is no bound at all: bend never reaches it
+const EXT_TIME = 0.5; // and it takes half its tree's life to get there
+
+// how far a segment has extended so far: it grows out from its base, it never just appears
+// how far a segment has extended out of its parent: from the ground up, one branch after
+// another, and stopped where a neighbour's wood already stands (its hold, set once)
+const progOf = (t: Tree, s: Seg): number =>
+  clamp((Math.min(t.age, s.hold) - s.start) / Math.max(0.001, s.dur), 0, 1);
+
+// where a segment actually is: its joints bent, itself lengthened, still only partly extended
+let AX = 0;
+let AY = 0;
+let BX = 0;
+let BY = 0;
+function endsOf(t: Tree, i: number): void {
+  const s = t.segs[i]!;
+  const p = s.parent;
+  AX = p >= 0 ? t.ex[p]! : 0;
+  AY = p >= 0 ? t.ey[p]! : 0;
+  const a = t.ang[i]!;
+  let L = Math.min(s.len * s.ext * progOf(t, s), s.cut);
+  // the soil is solid: wood that reaches it ends at the surface, it never grows through.
+  // shortening where it meets the ground is continuous — the joint does not have to choose
+  // which way to lie, which is what used to flip a branch over in a single frame
+  if (AY + Math.sin(a) * L > 0) L = Math.max(0, -AY / Math.sin(a));
+  BX = AX + Math.cos(a) * L;
+  BY = AY + Math.sin(a) * L;
+}
+
+function physics(t: Tree, dt: number): void {
+  const segs = t.segs;
+  const n = segs.length;
+
+  // a joint rests against a neighbour through two numbers: the furthest it may turn each way.
+  // they must never cross. when a new contact closes one past the other the branch is wedged
+  // between two neighbours, and the newest contact wins — otherwise the joint is pinned at an
+  // angle that leaves it standing inside the wood it is supposed to be leaning on
+  const closeHi = (i: number, v: number): void => {
+    t.restHi[i] = Math.min(t.restHi[i]!, v);
+    if (t.restLo[i]! > t.restHi[i]!) t.restLo[i] = t.restHi[i]!;
+  };
+  const closeLo = (i: number, v: number): void => {
+    t.restLo[i] = Math.max(t.restLo[i]!, v);
+    if (t.restHi[i]! < t.restLo[i]!) t.restHi[i] = t.restLo[i]!;
+  };
+
+  // the heaviest thing a twig ever carries is the glass ball hanging off it
+  t.ballM.fill(0);
+  for (const b of t.balls) {
+    const grow = clamp((t.age - b.birth) / b.grow, 0, 1);
+    if (grow > 0) t.ballM[b.seg] = (t.ballM[b.seg] ?? 0) + 1.6 * b.r * b.r * grow;
+  }
+
+  // 1. what each joint carries. every child is added after its parent, so walking the
+  //    segments backwards visits the tips first and the loads fall into place downwards
+  for (let i = n - 1; i >= 0; i--) {
+    const s = segs[i]!;
+    if (s.blocked) { t.load[i] = 0; t.mom[i] = 0; continue; }
+    const p = s.parent;
+    const bx = p >= 0 ? t.ex[p]! : 0;
+    const prog = progOf(t, s);
+    const mOwn = s.mass * prog * s.ext * s.ext; // longer, thicker wood weighs more
+    const bm = t.ballM[i] ?? 0;
+    let m = mOwn + bm;
+    let mom = mOwn * ((bx + t.ex[i]!) / 2 - bx) + bm * (t.ex[i]! - bx);
+    for (const c of t.kids[i]!) {
+      m += t.load[c]!;
+      mom += t.mom[c]! + t.load[c]! * (t.ex[i]! - bx);
+    }
+    t.load[i] = m;
+    t.mom[i] = mom;
+    // Hooke: a joint gives way in proportion to the moment on it and its own softness,
+    // and it creeps into that shape over a second or two instead of snapping to it. a joint
+    // leaning on a neighbour's wood cannot creep through it: the weight it carries stops at
+    // the branch it rests against. without that, a touching pair pushes into each other and
+    // is shoved back, frame after frame, and the whole crown shivers
+    let target = clamp((t.g.flex * GRAV * mom) / t.stiff[i]!, -0.5, 0.5);
+    target = clamp(target, t.restLo[i]!, t.restHi[i]!);
+    t.bend[i] = t.bend[i]! + (target - t.bend[i]!) * Math.min(1, dt * 1.5);
+  }
+
+  // 2. wood grows, and a neighbour's wood stops it. this is checked every frame, against the
+  //    shape of last frame, so canopies stop at the moment they touch instead of growing
+  //    through each other between two re-mappings. it stops both ways a segment gets longer:
+  //    the lengthening of old wood, and the first extension of new wood out of its parent.
+  //    only the first of these used to be checked, so a branch that had started growing
+  //    before a neighbour existed kept extending through the wood that neighbour grew since
+  if (ownMark.length !== occ.length) ownMark = new Uint8Array(occ.length);
+  for (const c of t.claims) ownMark[c] = 1;
+  for (let i = 0; i < n; i++) {
+    const s = segs[i]!;
+    if (s.blocked || s.frozen) continue;
+    endsOf(t, i);
+    const sx = t.x + BX, sy = groundY + BY;
+    if (sx < 4 || sx > W - 4 || sy < 4 || touchesOther(t.x + AX, groundY + AY, sx, sy)) {
+      s.frozen = true;
+      if (t.age < s.start + s.dur) s.hold = t.age; // still on its way out of the parent: it stops where it is
+      continue;
+    }
+    if (s.ext >= EXT_MAX) {
+      s.frozen = true;
+      continue;
+    }
+    const ramp = clamp((t.age - (s.start + s.dur)) / (t.g.life * EXT_TIME), 0, 1);
+    if (ramp <= 0) continue;
+    s.ext = Math.min(1 + (EXT_MAX - 1) * ramp, EXT_MAX);
+    if (s.ext >= EXT_MAX) s.frozen = true;
+  }
+
+  // 3. the shape that falls out of all this: parents first, because a child hangs off their end
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const s = segs[i]!;
+    if (s.blocked) continue;
+    const p = s.parent;
+    const bx = p >= 0 ? t.ex[p]! : 0;
+    const by = p >= 0 ? t.ey[p]! : 0;
+    const L0 = Math.min(s.len * s.ext * progOf(t, s), s.cut);
+    // the soil is solid, and the branch answers that by ending there: its tip rests on the
+    // surface and the wood above it keeps hanging from that point. it used to turn and lie
+    // along the ground instead, and the joint had to pick which way to lie — that choice
+    // flipped a branch from lying left to lying right in one frame and shook everything
+    // hanging off it, which is what looked like jitter
+    const tip = (na: number): [number, number] => {
+      const L = by + Math.sin(na) * L0 > 0 ? Math.max(0, -by / Math.sin(na)) : L0;
+      return [bx + Math.cos(na) * L, by + Math.sin(na) * L];
+    };
+    let a = (p >= 0 ? t.ang[p]! : -Math.PI / 2) + s.rel + t.bend[i]!;
+    let tp = tip(a);
+    let ex = tp[0];
+    let ey = tp[1];
+    // wood leans on wood: if the bend has pushed this branch's tip into a neighbour's
+    // claimed air, the joint gives way the other way until the tip is clear again —
+    // the two trees end up resting against each other, never through each other
+    if (touchesOther(t.x + bx, groundY + by, t.x + ex, groundY + ey)) {
+      const b0 = t.bend[i] ?? 0;
+      const away = b0 >= 0 ? -1 : 1;
+      let found = null;
+      let best = b0;
+      let bestHits = Infinity;
+      outer: for (let k = 0; k <= 50; k++) {
+        for (const dir of [away, -away]) {
+          const nb = clamp(b0 + dir * k * 0.02, -1, 1);
+          const [nx, ny] = tip((p >= 0 ? t.ang[p]! : -Math.PI / 2) + s.rel + nb);
+          const hits = overlapsOther(t.x + bx, groundY + by, t.x + nx, groundY + ny);
+          if (hits < bestHits) {
+            bestHits = hits;
+            best = nb;
+          }
+          if (hits === 0) {
+            found = nb;
+            break outer;
+          }
+          if (k === 0) break; // the angle it is already at, tried once
+        }
+      }
+      if (found !== null) {
+        // the joint may not turn further into the neighbour; it is free to turn away.
+        // this only closes the bound: the branch itself is never thrown to the clearing
+        // angle. one thing moves the joint, the same slow creep that bends wood under
+        // weight, and the bound is the limit it creeps up to. yanking it there and letting
+        // the weight pull it back was the second drive, and two drives around a sensor that
+        // is only read four times a second is what made a branch shiver in place
+        if (away === -1) closeHi(i, found);
+        else closeLo(i, found);
+      } else {
+        // no angle within reach frees this branch from its neighbour. it does not stay put
+        // inside the other tree's wood: it creeps to the angle that presses least hard, so
+        // wood that fell across wood climbs over it and clears instead of settling there
+        s.frozen = true;
+        if (away === -1) closeHi(i, best);
+        else closeLo(i, best);
+      }
+      a = (p >= 0 ? t.ang[p]! : -Math.PI / 2) + s.rel + t.bend[i]!;
+      tp = tip(a);
+      ex = tp[0];
+      ey = tp[1];
+    } else {
+      // the tip is clear of the neighbour again — but the joint is not let go at once. it is
+      // released slowly, a quarter as fast as it was pulled back. released at once, the branch
+      // slides off its neighbour, its own weight bends it back into the neighbour, the contact
+      // pulls it off again: a branch leaning on another tree would shiver twice a second,
+      // travelling a metre and going nowhere
+      const relax = BEND_RATE * dt * 0.25;
+      if (t.restHi[i]! < FREE) t.restHi[i] = Math.min(FREE, t.restHi[i]! + relax);
+      if (t.restLo[i]! > -FREE) t.restLo[i] = Math.max(-FREE, t.restLo[i]! - relax);
+    }
+    // the soil stopped this branch: the wood it reached is all it will ever have. without
+    // this a branch resting on the ground grows its full planned length back the moment its
+    // angle lifts a little — wood that was never there suddenly appears, and it looks like a twitch
+    if (by + Math.sin(a) * L0 > 0) {
+      const c = Math.max(0, -by / Math.sin(a));
+      if (c < s.cut) s.cut = c;
+    }
+    // wood that lies inside another tree's wood ends at that surface, the same way wood ends
+    // at the soil. it walks back to the surface rather than snapping to it: the surface is
+    // found on a grid, and a length that jumps to it in one frame is the twitch itself
+    const f = firstTouchWood(t.x + bx, groundY + by, t.x + ex, groundY + ey, t.id + 1);
+    if (f >= 0.1 && f < 0.92) {
+      const c = Math.max(2, Math.hypot(ex - bx, ey - by) * f - CELL * 0.5);
+      if (c < s.cut) s.cut = Math.max(c, s.cut - dt * 9);
+    }
+    t.ang[i] = a;
+    t.ex[i] = ex;
+    t.ey[i] = ey;
+    x0 = Math.min(x0, bx, ex); y0 = Math.min(y0, by, ey);
+    x1 = Math.max(x1, bx, ex); y1 = Math.max(y1, by, ey);
+  }
+  for (const c of t.claims) ownMark[c] = 0;
+  if (isFinite(x0)) { t.bbox.x0 = x0; t.bbox.y0 = y0; t.bbox.x1 = x1; t.bbox.y1 = y1; }
 }
 
 // ---------- the world ----------
@@ -420,6 +695,7 @@ interface Ash { x: number; y: number; vx: number; vy: number; }
 interface FireSq { x: number; y: number; s: number; at: number; } // a quad of fire, and when the front reaches it
 
 const trees: Tree[] = [];
+let treeSeq = 0; // every tree gets a number; the sky grid remembers who owns each cell
 const seeds: Seed[] = [];
 const flakes: Flake[] = [];
 const ash: Ash[] = [];
@@ -447,7 +723,54 @@ function cellAt(x: number, y: number): number {
   return cy * occCols + cx;
 }
 
-// does this segment, sampled along its length, touch a cell another tree holds?
+// the grid above says where a plan meant to grow. this one says where wood actually is, and
+// it is rebuilt every frame from the shape the last frame ended with. a branch may lean on a
+// neighbour's planned air and turn away from it, but it is only cut back for wood that is
+// really there — the plans reach much further than the trees do, and shortening for those
+// leaves a clearing of stumps
+const MIXED = 0xffff;
+let wood = new Uint16Array(1);
+
+function rebuildWood(): void {
+  if (wood.length !== occ.length) wood = new Uint16Array(occ.length);
+  else wood.fill(0);
+  for (const t of trees) {
+    if (t.burn >= 0) continue;
+    const own = t.id + 1;
+    for (let i = 0; i < t.segs.length; i++) {
+      const s = t.segs[i]!;
+      if (s.blocked) continue;
+      const p = s.parent;
+      const ax = p >= 0 ? t.ex[p]! : 0;
+      const ay = p >= 0 ? t.ey[p]! : 0;
+      const bx = t.ex[i]!, by = t.ey[i]!;
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
+      for (let k = 0; k <= n; k++) {
+        const c = cellAt(t.x + ax + (bx - ax) * (k / n), groundY + ay + (by - ay) * (k / n));
+        if (c < 0) continue;
+        const v = wood[c]!;
+        if (v === 0) wood[c] = own;
+        else if (v !== own) wood[c] = MIXED;
+      }
+    }
+  }
+}
+
+// where a branch first meets another tree's wood, as a fraction of its own length: -1 if it
+// never meets it. wood that lies inside a neighbour ends there
+function firstTouchWood(ax: number, ay: number, bx: number, by: number, own: number): number {
+  const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 3)));
+  for (let k = 1; k <= n; k++) {
+    const f = k / n;
+    const c = cellAt(ax + (bx - ax) * f, ay + (by - ay) * f);
+    if (c < 0) continue;
+    const v = wood[c]!;
+    if (v !== 0 && v !== own) return f;
+  }
+  return -1;
+}
+
+// does this candidate segment, sampled along its length, touch wood that is not its own tree's?
 function hitsNeighbour(treeX: number, s: Seg): boolean {
   const ax = treeX + s.x1, ay = groundY + s.y1, bx = treeX + s.x2, by = groundY + s.y2;
   const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
@@ -458,25 +781,70 @@ function hitsNeighbour(treeX: number, s: Seg): boolean {
   return false;
 }
 
-function claimSeg(t: Tree, s: Seg): void {
-  const ax = t.x + s.x1, ay = groundY + s.y1, bx = t.x + s.x2, by = groundY + s.y2;
+// the same question for wood that already belongs to this tree: ownMark blanks out its own cells
+let ownMark = new Uint8Array(1);
+
+function touchesOther(ax: number, ay: number, bx: number, by: number): boolean {
   const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
-  for (let k = 0; k <= n; k++) {
+  for (let k = 1; k <= n; k++) {
     const i = cellAt(ax + (bx - ax) * (k / n), ay + (by - ay) * (k / n));
-    if (i < 0) continue;
-    occ[i] = Math.min(occ[i]! + 1, 65535);
-    t.claims.push(i);
+    if (i >= 0 && occ[i]! > 0 && ownMark[i] === 0) return true;
+  }
+  return false;
+}
+// how much of a branch lies in a neighbour's air: 0 when it is clear. the joint that cannot
+// get clear at all uses this to pick the angle that presses least hard on its neighbour
+function overlapsOther(ax: number, ay: number, bx: number, by: number): number {
+  const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
+  let hits = 0;
+  for (let k = 1; k <= n; k++) {
+    const i = cellAt(ax + (bx - ax) * (k / n), ay + (by - ay) * (k / n));
+    if (i >= 0 && occ[i]! > 0 && ownMark[i] === 0) hits++;
+  }
+  return hits;
+}
+
+function claimSeg(t: Tree, i: number): void {
+  // a branch holds the whole air it is heading for, not just the part it has grown into
+  // so far: otherwise a seed planted beside a growing tree claims air the branch is about
+  // to reach, and the two grow straight through each other
+  endsOf(t, i);
+  const p = t.segs[i]!.parent;
+  const ax = p >= 0 ? t.ex[p]! : 0, ay = p >= 0 ? t.ey[p]! : 0;
+  const a = t.ang[i]!, L = Math.min(t.segs[i]!.len * t.segs[i]!.ext, t.segs[i]!.cut);
+  const bx = ax + Math.cos(a) * L, by = ay + Math.sin(a) * L;
+  const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (CELL / 2)));
+  const me = t.id + 1;
+  for (let k = 0; k <= n; k++) {
+    const c = cellAt(t.x + ax + (bx - ax) * (k / n), groundY + ay + (by - ay) * (k / n));
+    if (c < 0) continue;
+    if (occ[c]! > 0) continue; // territory is first-come and keeps its owner: whoever reached a
+    // cell of sky owns it for as long as their wood lies there, so a tree that later bends into
+    // a neighbour's air is a trespasser, and trespassing stops it
+    occ[c] = me;
+    t.claims.push(c);
   }
 }
 
 function claimTree(t: Tree): void {
   t.claims.length = 0;
-  for (const s of t.segs) if (!s.blocked) claimSeg(t, s);
+  for (let i = 0; i < t.segs.length; i++) if (!t.segs[i]!.blocked) claimSeg(t, i);
 }
 
 function releaseTree(t: Tree): void {
-  for (const i of t.claims) if (occ[i]! > 0) occ[i] = occ[i]! - 1;
+  const me = t.id + 1;
+  for (const i of t.claims) if (occ[i] === me) occ[i] = 0;
   t.claims.length = 0;
+}
+
+// the sky each tree holds is re-read from where its wood actually is: it bends and lengthens,
+// so the map of who owns what has to follow it. each tree lets go of its old cells and takes
+// up the new ones in one turn, so a cell only ever changes hands when its owner vacates it
+function remapSky(): void {
+  for (const t of trees) {
+    releaseTree(t);
+    claimTree(t);
+  }
 }
 
 reclaim = (): void => {
@@ -486,29 +854,66 @@ reclaim = (): void => {
 resetOcc();
 
 // a seed settles into the nearest gap rather than straight under a canopy
-function freeX(x: number): number {
-  let best = x;
-  let bestScore = Infinity;
-  for (let k = 0; k < 12; k++) {
-    const cx = clamp(x + (worldRng() - 0.5) * 180, 30, W - 30);
+// where a seed that lands at x would actually put down its roots: the clearest of a number
+// of spots nearby, best first. a seed does not refuse the ground it fell on, it looks around
+function freeX(x: number): number[] {
+  const cands: { x: number; score: number }[] = [];
+  const seen = new Set<number>();
+  for (let k = 0; k < 24; k++) {
+    const cx = Math.round(clamp(x + (worldRng() - 0.5) * 240, 30, W - 30));
+    if (seen.has(cx)) continue; // near the edge the candidates pile up on the same spot, and
+    // a seed would then try the same ground twenty times instead of looking around
+    seen.add(cx);
     let score = 0;
-    for (let y = groundY - 6; y > groundY - 160; y -= CELL) {
+    // the trunk corridor right above the spot counts most: a seed whose trunk would rise
+    // through a neighbour's crown is a seed already in the shade; the wider sky above counts less
+    for (let y = groundY - 6; y > 6; y -= CELL) {
       const i = cellAt(cx, y);
-      if (i >= 0) score += occ[i]!;
+      if (i >= 0 && occ[i]! > 0) score += y > groundY - 120 ? 6 : 1;
     }
-    if (score < bestScore) { bestScore = score; best = cx; }
-    if (bestScore === 0) break;
+    // and two trunks in the same column read as one tree: a seedling roots beside a trunk,
+    // not through it
+    for (const o of trees) if (Math.abs(cx - o.x) < 16) score += 40;
+    cands.push({ x: cx, score });
   }
-  return best;
+  cands.sort((a, b) => a.score - b.score);
+  return cands.map((c) => c.x);
 }
 
 function plant(g: Genome, x: number): Tree {
-  const px = freeX(x);
-  const bin = clamp(Math.floor(px / BIN), 0, fertility.length - 1);
-  const fert = fertility[bin] ?? 0;
-  // crowded ground, or ground starved of ash, grows somewhat smaller trees — never a refused seed
-  const scale = clamp((0.8 + 0.2 * fert) * Math.sqrt(14 / (14 + trees.length)), 0.45, 1);
-  const t = buildTree(g, clamp(px, 30, W - 30), scale);
+  // crowded ground, or ground starved of ash, grows somewhat smaller trees — never a refused seed.
+  // crowding is measured against the width of the clearing: a narrow window holds fewer trees
+  // before canopies would meet, and past that everything simply grows smaller
+  const cap = Math.max(5, W / 85);
+  // first the clearest ground nearby, and only then a smaller plan: a seed that lands in a
+  // crown will not put its trunk through it, but a seed that lands in a gap grows full size
+  let px = clamp(x, 30, W - 30);
+  let t: Tree | null = null;
+  for (const cx of freeX(x).slice(0, 4)) {
+    const fert = fertility[clamp(Math.floor(cx / BIN), 0, fertility.length - 1)] ?? 0;
+    let scale = clamp((0.8 + 0.2 * fert) * Math.sqrt(cap / (cap + trees.length)), 0.4, 1);
+    for (let k = 0; k < 4; k++) {
+      const cand = buildTree(g, cx, scale);
+      if (!cand.segs[0]!.blocked) {
+        px = cx;
+        t = cand;
+        break;
+      }
+      scale *= 0.72; // in shade a seed grows smaller: shrink the plan until the trunk fits
+    }
+    if (t) break;
+  }
+  if (t === null) {
+    // nowhere clear and no gap small enough: a seedling still sprouts, in whatever light is left
+    px = clamp(freeX(x)[0]!, 30, W - 30);
+    const fert = fertility[clamp(Math.floor(px / BIN), 0, fertility.length - 1)] ?? 0;
+    const scale = clamp((0.8 + 0.2 * fert) * Math.sqrt(cap / (cap + trees.length)), 0.4, 1);
+    t = buildTree(g, px, scale);
+    t.segs[0]!.blocked = false;
+  }
+  physics(t, 0); // lay the plan out in the arrays first: claiming sky with every angle still
+  // at zero would claim a horizontal ray, and neighbours planted in the next quarter second
+  // would read that garbage and happily grow into the tree's crown
   trees.push(t);
   claimTree(t);
   return t;
@@ -529,8 +934,10 @@ const isDead = (t: Tree): boolean => t.age >= t.g.life;
 // ---------- fractal dissolve: a quadtree of falling pixels ----------
 
 function intersects(t: Tree, x0: number, y0: number, x1: number, y1: number): boolean {
-  for (const s of t.segs) {
-    const mx = (s.x1 + s.x2) / 2, my = (s.y1 + s.y2) / 2;
+  for (let i = 0; i < t.segs.length; i++) {
+    if (t.segs[i]!.blocked) continue;
+    endsOf(t, i);
+    const mx = (AX + BX) / 2, my = (AY + BY) / 2;
     if (mx >= x0 && mx <= x1 && my >= y0 && my <= y1) return true;
   }
   return false;
@@ -579,13 +986,16 @@ function ignite(t: Tree): void {
   // stamp this tree's own wood into a grid, then read any square out of it in one step:
   // the flame keeps the shape of the tree instead of filling its box
   const grid = new Int32Array(row * row);
-  for (const s of t.segs) {
-    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+  for (let i = 0; i < t.segs.length; i++) {
+    const s = t.segs[i]!;
+    if (s.blocked) continue;
+    endsOf(t, i);
+    const len = Math.hypot(BX - AX, BY - AY);
     const steps = Math.max(1, Math.ceil(len / (cell / 2)));
     for (let k = 0; k <= steps; k++) {
       const u = k / steps;
-      const cx = clamp(Math.floor((s.x1 + (s.x2 - s.x1) * u - bx) / cell), 0, n - 1);
-      const cy = clamp(Math.floor((s.y1 + (s.y2 - s.y1) * u - by) / cell), 0, n - 1);
+      const cx = clamp(Math.floor((AX + (BX - AX) * u - bx) / cell), 0, n - 1);
+      const cy = clamp(Math.floor((AY + (BY - AY) * u - by) / cell), 0, n - 1);
       grid[(cy + 1) * row + cx + 1] = 1;
     }
   }
@@ -622,45 +1032,90 @@ function ignite(t: Tree): void {
 // sky, by the neighbours' wood and by a budget; most plans never do this at all
 const MAX_BUDS = 220;
 
+// a bud leaves along the branch as that branch actually hangs — bent, lengthened — and then
+// reaches for whichever of a few tries finds the most open sky
 function keepGrowing(t: Tree, dt: number): void {
   if (t.g.extra === 0 || t.burn >= 0 || t.budded >= MAX_BUDS || t.tips.length === 0) return;
   if (worldRng() > 1.4 * t.g.extra * dt) return;
   const cands: number[] = [];
   for (const i of t.tips) {
     const s = t.segs[i]!;
-    if (t.age > s.start + s.dur * 2) cands.push(i);
+    if (!s.frozen && t.age > s.start + s.dur * 2) cands.push(i);
   }
   if (cands.length === 0) return;
   const pi = cands[Math.floor(worldRng() * cands.length)]!;
   const p = t.segs[pi]!;
-  const dir = Math.atan2(p.y2 - p.y1, p.x2 - p.x1) + gauss(worldRng) * ((t.g.angle * Math.PI) / 180) * 1.2;
-  const l = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) * (0.75 + worldRng() * 0.55);
+  endsOf(t, pi); // where that tip really is now, after all its joints have bent
+  const base = t.ang[pi]!; // the branch's real direction, not the one the plan wrote
+  const spread = ((t.g.angle * Math.PI) / 180) * 1.2;
+  const len = Math.hypot(BX - AX, BY - AY) * (0.75 + worldRng() * 0.55);
+  if (len < 1) return; // the tip this bud hangs off has no wood of its own: nothing to grow from
+
+  for (const i of t.claims) ownMark[i] = 1;
+  let bestDir = 0;
+  let bestScore = -Infinity;
+  for (let k = 0; k < 3; k++) {
+    const dir = base + gauss(worldRng) * spread - 0.3; // a lean toward the light
+    const sx = t.x + BX + Math.cos(dir) * len, sy = groundY + BY + Math.sin(dir) * len;
+    if (sx < 6 || sx > W - 6 || sy < 6 || BY + Math.sin(dir) * len > 0) continue; // out of the sky, or into the ground
+    let open = 0;
+    let blocked = false;
+    const n = Math.max(1, Math.ceil(len / (CELL / 2)));
+    for (let j = 1; j <= n; j++) {
+      const c = cellAt(t.x + BX + Math.cos(dir) * len * (j / n), groundY + BY + Math.sin(dir) * len * (j / n));
+      if (c < 0) continue;
+      if (occ[c]! > 0 && ownMark[c] === 0) { blocked = true; break; }
+      open += occ[c]! === 0 ? 1 : 0;
+    }
+    if (blocked) continue; // that air belongs to someone else
+    const score = open + 1.5 * -Math.sin(dir); // open sky, and up
+    if (score > bestScore) { bestScore = score; bestDir = dir; }
+  }
+  for (const i of t.claims) ownMark[i] = 0;
+  if (bestScore === -Infinity) return; // nowhere to go: the tendril stops here
+
   const s: Seg = {
-    x1: p.x2, y1: p.y2, x2: p.x2 + Math.cos(dir) * l, y2: p.y2 + Math.sin(dir) * l,
-    depth: p.depth, parent: pi, blocked: false, start: t.age, dur: l / t.g.rate, tip: true,
+    x1: BX, y1: BY, x2: BX + Math.cos(bestDir) * len, y2: BY + Math.sin(bestDir) * len,
+    depth: p.depth, parent: pi, blocked: false, start: t.age, dur: len / t.g.rate,
+    tip: true, tint: Math.floor(worldRng() * 5), rel: bestDir - base, len, mass: 0, ext: 1, frozen: false, hold: Infinity,
+    cut: len * EXT_MAX,
   };
-  if (hitsNeighbour(t.x, s)) return; // that air belongs to someone else: the tendril stops here
-  const sx = t.x + s.x2, sy = groundY + s.y2;
-  if (sx < 6 || sx > W - 6 || sy < 6 || s.y2 > 0) return; // out of the sky, or into the ground
+  s.mass = len * ((t.maxDepth - s.depth + 1) * (len / 9) + 0.5);
+  const i = t.segs.length;
   t.segs.push(s);
-  (t.byDepth[s.depth] ??= []).push(s);
-  t.tips.push(t.segs.length - 1);
-  claimSeg(t, s);
+  t.kids.push([]);
+  t.kids[pi]!.push(i);
+  (t.byDepth[s.depth] ??= []).push(i);
+  t.bend.push(0);
+  t.load.push(0);
+  t.mom.push(0);
+  t.ballM.push(0);
+  t.ex.push(BX);
+  t.ey.push(BY);
+  t.ang.push(base);
+  t.restLo.push(-FREE);
+  t.restHi.push(FREE);
+  t.stiff.push(Math.pow((t.maxDepth - s.depth + 1) * (len / 9) + 0.5, 4) / Math.max(1, len));
+  t.tips.push(i);
+  claimSeg(t, i);
   t.budded++;
-  const bb = t.bbox;
-  bb.x0 = Math.min(bb.x0, s.x1, s.x2);
-  bb.x1 = Math.max(bb.x1, s.x1, s.x2);
-  bb.y0 = Math.min(bb.y0, s.y1, s.y2);
-  bb.y1 = Math.max(bb.y1, s.y1, s.y2);
 }
 
 // ---------- input ----------
+
+// a ball hangs at the end of the twig that carries it — which bends, so the ball swings with it
+function ballPos(t: Tree, b: Ball): [number, number] {
+  if (b.seg >= t.segs.length) return [t.x + b.x, groundY + b.y];
+  endsOf(t, b.seg);
+  return [t.x + BX, groundY + BY];
+}
 
 function ballAt(t: Tree, mx: number, my: number): Ball | null {
   if (t.burn >= 0 || isDead(t)) return null; // no picking from dead or burning trees
   for (const b of t.balls) {
     if (t.age < b.birth + b.grow * 0.5) continue; // only grown balls can be knocked off
-    const dx = t.x + b.x - mx, dy = groundY + b.y - my;
+    const [x, y] = ballPos(t, b);
+    const dx = x - mx, dy = y - my;
     if (dx * dx + dy * dy <= (b.r + 5) * (b.r + 5)) return b;
   }
   return null;
@@ -673,14 +1128,15 @@ function woodAt(mx: number, my: number): Tree | null {
     if (t.burn >= 0) continue; // nothing to click but fire
     const { x0, y0, x1, y1 } = t.bbox;
     if (mx < t.x + x0 - 6 || mx > t.x + x1 + 6 || my < groundY + y0 - 6 || my > groundY + y1 + 6) continue;
-    for (const s of t.segs) {
+    for (let j = 0; j < t.segs.length; j++) {
+      const s = t.segs[j]!;
       if (s.blocked || t.age < s.start) continue;
-      const p = clamp((t.age - s.start) / s.dur, 0, 1);
-      const ax = t.x + s.x1, ay = groundY + s.y1;
-      const bx = ax + (s.x2 - s.x1) * p, by = ay + (s.y2 - s.y1) * p;
+      endsOf(t, j);
+      const ax = t.x + AX, ay = groundY + AY;
+      const bx = t.x + BX, by = groundY + BY;
       const dx = bx - ax, dy = by - ay;
-      const len = dx * dx + dy * dy;
-      const u = len > 0 ? clamp(((mx - ax) * dx + (my - ay) * dy) / len, 0, 1) : 0;
+      const l2 = dx * dx + dy * dy;
+      const u = l2 > 0 ? clamp(((mx - ax) * dx + (my - ay) * dy) / l2, 0, 1) : 0;
       const px = ax + dx * u - mx, py = ay + dy * u - my;
       if (px * px + py * py <= 36) return t;
     }
@@ -700,9 +1156,10 @@ canvas.addEventListener('pointerdown', (e) => {
     if (b !== null) {
       t.balls.splice(t.balls.indexOf(b), 1);
       const n = 5 + Math.floor(worldRng() * 4);
+      const [bx, by] = ballPos(t, b);
       for (let i = 0; i < n; i++) {
         seeds.push({
-          x: t.x + b.x, y: groundY + b.y,
+          x: bx, y: by,
           vx: gauss(worldRng) * 90, vy: -40 - worldRng() * 60,
           g: mutate(t.g, i),
         });
@@ -735,30 +1192,39 @@ function drawTree(t: Tree): void {
   for (let d = 0; d <= t.maxDepth; d++) {
     const group = t.byDepth[d];
     if (group === undefined) continue;
-    const light = dead ? 16 : 34 + d * 3 - age * 14;
-    const hue = dead ? 215 : t.g.hue;
-    ctx!.strokeStyle = `hsl(${hue} ${dead ? 8 : sat}% ${light}%)`;
-    // line weight is the branch's own thickness: a tree shrunk to fit the sky is still wood
+    let ext = 0;
+    for (const i of group) ext += t.segs[i]!.ext;
+    ext /= group.length;
+    // line weight is the branch's own thickness: a tree shrunk to fit the sky is still wood,
+    // and wood that has lengthened for years is wood that has thickened with it
     ctx!.lineWidth = Math.max(
       1,
-      Math.max(1.1, (t.maxDepth - d + 1) * 0.7 * (t.g.len / 9)) * Math.min(1.5, Math.max(0.55, Math.sqrt(t.fit))),
+      Math.max(1.1, (t.maxDepth - d + 1) * 0.7 * (t.g.len / 9) * (1 + 0.5 * (ext - 1))) *
+        Math.min(1.5, Math.max(0.55, Math.sqrt(t.fit))),
     );
-    ctx!.beginPath();
-    for (const s of group) {
-      if (s.blocked) continue; // stopped by a neighbour: this one never grew
-      const p = clamp((t.age - s.start) / s.dur, 0, 1);
-      if (p <= 0) continue;
-      ctx!.moveTo(t.x + s.x1, groundY + s.y1);
-      ctx!.lineTo(t.x + s.x1 + (s.x2 - s.x1) * p, groundY + s.y1 + (s.y2 - s.y1) * p);
+    // one path per shade, so the canopy is mottled twig by twig without a stroke per twig
+    for (let tint = 0; tint < 5; tint++) {
+      const hue = dead ? 215 : t.g.hue + (tint - 2) * 9 + d * 1.5;
+      const light = (dead ? 16 : 34 + d * 3 - age * 14) + (dead ? 0 : (tint - 2) * 3);
+      ctx!.strokeStyle = `hsl(${hue} ${dead ? 8 : sat}% ${light}%)`;
+      ctx!.beginPath();
+      for (const i of group) {
+        const s = t.segs[i]!;
+        if (s.blocked || s.tint !== tint) continue; // stopped by a neighbour: this one never grew
+        if (progOf(t, s) <= 0) continue;
+        endsOf(t, i); // bent by the weight above it, lengthened by its own years
+        ctx!.moveTo(t.x + AX, groundY + AY);
+        ctx!.lineTo(t.x + BX, groundY + BY);
+      }
+      ctx!.stroke();
     }
-    ctx!.stroke();
   }
   if (dead) return;
   for (const b of t.balls) {
     const grow = clamp((t.age - b.birth) / b.grow, 0, 1); // the ball swells slowly
     if (grow <= 0) continue;
     const r = b.r * grow;
-    const x = t.x + b.x, y = groundY + b.y;
+    const [x, y] = ballPos(t, b);
     ctx!.fillStyle = `hsl(${b.hue} 70% 55%)`;
     ctx!.beginPath();
     ctx!.arc(x, y, r, 0, Math.PI * 2);
@@ -773,6 +1239,7 @@ function drawTree(t: Tree): void {
 // ---------- the loop ----------
 
 let last = performance.now();
+let lastMap = 0;
 
 function frame(now: number): void {
   const dt = Math.min((now - last) / 1000, 0.05);
@@ -788,6 +1255,10 @@ function frame(now: number): void {
     ctx!.fillStyle = `hsla(${p.hue} 45% 55% / ${p.a})`;
     ctx!.fillRect(p.x, p.y, 2, 2);
   }
+
+  // before anything moves: where every tree's wood really lies this frame, so a branch that
+  // ends up inside a neighbour knows the surface it has to stop at
+  rebuildWood();
 
   for (const t of trees) {
     t.age += dt;
@@ -816,13 +1287,15 @@ function frame(now: number): void {
       if (t.burn >= 1) releaseTree(t); // the canopy is gone: its sky is free for whatever follows
     }
     keepGrowing(t, dt);
+    physics(t, dt); // weight bends the wood, the wood lengthens, the shape is what gets drawn
     // a ripe ball sheds a seed now and then — the clearing feeds itself, clicks only speed it up
     if (t.burn < 0 && !isDead(t)) {
       for (const b of t.balls) {
         if (t.age < b.birth + b.grow) continue;
         if (worldRng() < 0.03 * dt) {
+          const [bx, by] = ballPos(t, b);
           seeds.push({
-            x: t.x + b.x, y: groundY + b.y,
+            x: bx, y: by,
             vx: gauss(worldRng) * 70, vy: -20 - worldRng() * 40,
             g: mutate(t.g, 1 + Math.floor(worldRng() * 999)),
           });
@@ -830,6 +1303,13 @@ function frame(now: number): void {
       }
     }
     drawTree(t);
+  }
+
+  // who owns which sky is not fixed at planting: wood bends, lengthens and burns away,
+  // so the map is re-read a few times a second and crowding is re-applied to it
+  if (now - lastMap > 250) {
+    lastMap = now;
+    remapSky();
   }
 
   // a burnt tree is nothing but fire squares and ash now: it leaves the world
@@ -902,11 +1382,11 @@ function frame(now: number): void {
     f.rot += f.vr * dt;
     ctx!.save();
     if (f.flame) {
-      // fire is always flamey: white-hot while young, then gold, then a dying red — never wood-brown
+      // fire is always firey: white-hot while young, then gold, then a dying red — never a leaf colour
       const lf = clamp(f.life, 0, 1);
       const flicker = 1 + 0.22 * Math.sin(now / 60 + f.x * 0.7);
       ctx!.globalAlpha = clamp(lf * 2.2, 0, 1);
-      ctx!.fillStyle = `hsl(${18 + 34 * lf} 100% ${(58 + 18 * lf) * flicker}%)`;
+      ctx!.fillStyle = `hsl(${8 + 32 * lf} ${100 - 30 * lf}% ${(56 + 22 * lf) * flicker}%)`;
       const s = f.s * (0.35 + 0.65 * lf);
       ctx!.fillRect(f.x - s / 2, f.y - s / 2, s, s);
     } else {
@@ -933,3 +1413,13 @@ function frame(now: number): void {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+
+// the state, for the headless checks: only with ?debug, and nothing on the page reads it
+if (new URLSearchParams(location.search).has('debug')) {
+  const w = window as unknown as Record<string, unknown>;
+  w.__world = {
+    trees, seeds, ash, flakes, fertility, occ,
+    get cols() { return occCols; }, get rows() { return occRows; }, get CELL() { return CELL; },
+    get groundY() { return groundY; }, get W() { return W; }, get H() { return H; },
+  };
+}

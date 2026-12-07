@@ -10,9 +10,15 @@ mutate the numbers by a Gaussian and occasionally edit the grammar itself: a bra
 switched. Some genomes are indeterminate: their outermost tips keep budding new segments, so those trees never stop
 growing until the sky, or a neighbour's wood, says no.
 
-Every tree claims the sky it grows into. A branch that would cross into a neighbour's air stops there, and so does
-everything it was going to grow. Nothing is ever refused a place to grow: crowded ground, or ground short of ash,
-only grows smaller trees.
+Every tree claims the sky it grows into — the whole air its branches are heading for, not just the part already
+grown. A branch that would cross into a neighbour's air stops there, and so does everything it was going to grow,
+so canopies press against each other instead of through each other. Nothing is ever refused a place to grow:
+crowded ground, or ground short of ash, only grows smaller trees.
+
+Wood has weight and stiffness. Each joint carries the mass of everything above it, and gives way like a spring in
+proportion to that load — a heavy crown bends the trunk under it, a glass ball hanging off a twig bends the twig,
+and what grows above bends what grew below. A branch that bends into a neighbour's air leans on it instead. The
+soil is solid: a branch may lie along the ground but never through it.
 
 A tree lives, fruits christmas balls, and dries out. Fire takes a whole tree at one instant — it turns into a
 quadtree of flame squares, no wood left behind — which flicker, rise on hot air and fall as ash into the strip of
@@ -29,7 +35,8 @@ None — the page draws everything itself on a canvas, from the rewriting rules 
 
 ## How it was made
 
-Claude (Anthropic) as the model, OpenCode as the agent, a few thousand tokens.
+Claude (Anthropic) as the model, OpenCode as the agent: about a million tokens, half read and half written, over
+some forty headless checks of the physics.
 
 ## Publishing
 
